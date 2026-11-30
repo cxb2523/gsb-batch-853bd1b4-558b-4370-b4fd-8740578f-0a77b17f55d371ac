@@ -1,0 +1,38 @@
+# Dependencies
+/node_modules/
+/worker/node_modules/
+/web/node_modules/
+
+# Cloudflare Worker local state
+.wrangler/
+
+# Built web app (esbuild output)
+/web/dist/
+
+# Release/package outputs
+/.release/
+/.coverage/
+*.crx
+*.xpi
+
+# Local-only coordination notes
+/.private-discussion/
+/.claude/
+
+# Local secrets and machine-specific files
+.env
+.env.*
+*.pem
+*.key
+.DS_Store
+
+# Logs and temporary files
+*.log
+*.tmp
+*.swp
+.claude/skills/graphify/
+.claude/settings.local.json
+.copilot/skills/graphify/
+.codex/skills/graphify/
+.codex/hooks.json
+graphify-out/
