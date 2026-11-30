@@ -1,0 +1,117 @@
+/* Graphics settings panel (src/quality-ui.js). Matches the dark glass HUD and Silkscreen type. */
+
+#quality-panel {
+  box-sizing: border-box;
+  left: 28px;
+  top: var(--quality-top, 244px);
+  width: 268px;
+  padding: 12px 14px;
+  font-size: 11px;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+#place .tools button[aria-expanded="true"]::after { opacity: 0; }
+#quality-panel[hidden] { display: none; }
+
+#quality-panel header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+#quality-panel header b {
+  font-weight: 400;
+  font-size: 13px;
+  color: #ffc95a;
+}
+#quality-panel .badge {
+  font-size: 9px;
+  color: #9a9db0;
+  padding: 1px 6px;
+  border: 1px solid rgba(255,255,255,.16);
+  border-radius: 4px;
+}
+#quality-panel .badge.low {
+  color: #ffc95a;
+  border-color: rgba(255,201,90,.55);
+}
+#quality-panel .q-close {
+  margin-left: auto;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  font: inherit;
+  font-size: 14px;
+  line-height: 1;
+  color: #C4C6D4;
+  background: none;
+  border: 0;
+  border-radius: 4px;
+  cursor: pointer;
+}
+#quality-panel .q-close:hover { color: #ffc95a; }
+
+#quality-panel .presets {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid rgba(255,255,255,.12);
+}
+#quality-panel button.q-btn {
+  font: inherit;
+  font-size: 10px;
+  color: #C4C6D4;
+  background: rgba(255,255,255,.06);
+  border: 1px solid rgba(255,255,255,.18);
+  border-radius: 6px;
+  padding: 5px 8px;
+  cursor: pointer;
+}
+#quality-panel button.q-btn:hover {
+  border-color: rgba(255,255,255,.45);
+  color: #F2F2F5;
+}
+#quality-panel button.q-btn.on {
+  border-color: #ffc95a;
+  color: #1b1406;
+  background: #ffc95a;
+}
+
+#quality-panel .rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+#quality-panel .row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+#quality-panel .row span {
+  color: #D8D8E0;
+  font-size: 10px;
+}
+#quality-panel .seg {
+  display: inline-flex;
+  gap: 3px;
+}
+#quality-panel .seg button {
+  padding: 3px 6px;
+  font-size: 9px;
+}
+
+@media (pointer: coarse) {
+  #quality-panel {
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    width: min(328px, calc(100vw - 32px));
+    padding: 14px 16px;
+    gap: 12px;
+  }
+  #quality-panel button.q-btn { padding: 7px 9px; font-size: 11px; }
+  #quality-panel .seg button { padding: 5px 8px; font-size: 10px; }
+}

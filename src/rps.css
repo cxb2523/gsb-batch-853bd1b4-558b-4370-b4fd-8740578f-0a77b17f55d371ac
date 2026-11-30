@@ -1,0 +1,33 @@
+/* Rock, paper, scissors (src/rps.js): a small panel at the top, in the stack of invite cards (#invites),
+   same glass and type as the HUD. Only the two players see it. */
+#invites #rps { position: static; display: flex; flex-direction: column; gap: 8px;
+       width: min(300px, calc(100vw - 32px)); box-sizing: border-box; padding: 12px 14px; font-size: 11px; color: #F2F2F5; }
+#invites #rps[hidden] { display: none; }
+#rps header { display: flex; align-items: center; gap: 4px; font-size: 11px; color: #C4C6D4; }
+#rps header b { font-weight: 400; color: var(--name, #ffc95a); }
+#rps p { margin: 0; text-align: center; }
+#rps .score { font-size: 14px; color: #ffc95a; }
+#rps .score small { font-size: 10px; color: #9a9db0; }
+#rps .status { color: #D8D8E0; }
+#rps .time { font-size: 10px; color: #9a9db0; font-variant-numeric: tabular-nums; }
+#rps .hands { display: flex; justify-content: center; gap: 8px; }
+#rps .hand { display: flex; flex-direction: column; align-items: center; gap: 2px; width: 72px; padding: 8px 0 6px; font: inherit; color: #F2F2F5;
+             background: rgba(0,0,0,.4); border: 1px solid rgba(255,255,255,.16); border-radius: 8px; cursor: pointer; }
+#rps .hand span { font-size: 26px; line-height: 30px; }
+#rps .hand small { font-size: 9px; color: #9a9db0; }
+#rps .hand:hover:not(:disabled) { border-color: #ffc95a; }
+#rps .hand.on { border-color: #ffc95a; background: rgba(255,201,90,.14); }
+#rps .hand:disabled:not(.on) { opacity: .45; cursor: default; }
+#rps .after { display: flex; justify-content: center; align-items: center; gap: 8px; }
+#rps .after small { color: #D8D8E0; }
+#rps button.word { font: inherit; font-size: 11px; color: #F2F2F5; background: rgba(0,0,0,.4); cursor: pointer;
+                   border: 1px solid rgba(255,255,255,.16); border-radius: 6px; padding: 5px 12px; }
+#rps button.word.main { border-color: #ffc95a; color: #ffc95a; }
+#rps button.word:hover { background: rgba(255,255,255,.1); }
+#invites .rps-invite .glyph { font-size: 14px; }
+#invites .rps-invite button.ico { font-size: 13px; }
+#rps button.word:disabled { opacity: .5; cursor: default; }
+@media (pointer: coarse) {
+  #rps .hand { width: 80px; padding: 10px 0 8px; }
+}
+.social-card button.ico:disabled { opacity: .45; cursor: default; } /* the challenge, while they are too far */
