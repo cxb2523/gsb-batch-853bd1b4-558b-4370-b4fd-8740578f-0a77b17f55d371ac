@@ -1,0 +1,10 @@
+node_modules/
+out/
+*.part
+selection.json
+selection.png
+refs/
+__pycache__/
+selection/
+.motlab/
+example_mesh/
