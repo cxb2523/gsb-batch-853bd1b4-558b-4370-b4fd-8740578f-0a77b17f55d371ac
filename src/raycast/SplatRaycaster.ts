@@ -4,13 +4,47 @@ export interface Ray {
 }
 
 export interface RaycastHit {
+  /**
+   * Original splat index in the caller's input ordering. When a build-time
+   * sorted-position -> original-index mapping is present this is the result of
+   * the lookup; otherwise it equals the traversal/array position.
+   */
   splatIndex: number;
   distance: number;
   position: Float32Array;
 }
 
 export class SplatRaycaster {
+  /**
+   * Mapping from sorted leaf position to original splat index:
+   * `sortedToOriginal[sortedPosition] === originalSplatIndex`.
+   * May be absent, in which case traversal positions are reported directly.
+   */
+  private sortedToOriginal: Uint32Array | null = null;
+
   constructor(private device?: any, private bvhBuffer?: any) {}
+
+  /**
+   * Installs the permutation produced by `BVHBuilder.buildHierarchy`.
+   * After this call, every `RaycastHit.splatIndex` returned by
+   * {@link intersectRay} is an original splat index rather than a sorted
+   * position. Pass `null` to clear the mapping.
+   */
+  public setIndexMapping(sortedToOriginal: Uint32Array | null): void {
+    this.sortedToOriginal = sortedToOriginal;
+  }
+
+  /**
+   * Returns the original splat index for a leaf addressed by its sorted
+   * position. Falls back to the position itself when no mapping is installed
+   * (e.g. a raycaster used without a preceding build).
+   */
+  private toOriginalIndex(sortedPosition: number): number {
+    if (this.sortedToOriginal && sortedPosition < this.sortedToOriginal.length) {
+      return this.sortedToOriginal[sortedPosition];
+    }
+    return sortedPosition;
+  }
 
   /**
    * Ray-AABB Slab intersection test.
@@ -52,10 +86,33 @@ export class SplatRaycaster {
     return tmin >= 0 ? tmin : (tmax >= 0 ? tmax : null);
   }
 
-  public async intersectRay(ray: Ray, splatPositions?: Float32Array): Promise<RaycastHit | null> {
+  /**
+   * Intersects a ray against the splat bounding volumes.
+   *
+   * `splatPositions` is indexed by traversal position (the sorted order when
+   * a mapping was installed via {@link setIndexMapping}). The returned
+   * `splatIndex` is always translated back to the caller's original splat
+   * ordering through that mapping.
+   *
+   * An explicit `sortedToOriginal` argument overrides the instance mapping for
+   * this call only.
+   */
+  public async intersectRay(
+    ray: Ray,
+    splatPositions?: Float32Array,
+    sortedToOriginal?: Uint32Array | null
+  ): Promise<RaycastHit | null> {
     if (!splatPositions || splatPositions.length === 0) {
       return null;
     }
+
+    const mapping = sortedToOriginal !== undefined ? sortedToOriginal : this.sortedToOriginal;
+    const resolveIndex = (sortedPosition: number): number => {
+      if (mapping && sortedPosition < mapping.length) {
+        return mapping[sortedPosition];
+      }
+      return sortedPosition;
+    };
 
     let closestDist = Infinity;
     let hitIndex = -1;
@@ -75,7 +132,8 @@ export class SplatRaycaster {
 
       if (dist !== null && dist < closestDist) {
         closestDist = dist;
-        hitIndex = i;
+        // `i` is the sorted traversal position; record the original index.
+        hitIndex = resolveIndex(i);
       }
     }
 
@@ -98,5 +156,9 @@ export class SplatRaycaster {
     if (this.bvhBuffer && typeof this.bvhBuffer.destroy === 'function') {
       this.bvhBuffer.destroy();
     }
+    // Release all references held from the build so nothing survives destroy().
+    this.bvhBuffer = undefined;
+    this.device = undefined;
+    this.sortedToOriginal = null;
   }
 }

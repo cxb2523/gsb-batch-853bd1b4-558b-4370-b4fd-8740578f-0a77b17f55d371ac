@@ -23,15 +23,18 @@ export async function setupSplatRaycasting(
   // 2. Build the BVH
   const builder = new BVHBuilder(device);
   
-  // Using the new API
-  const bvhBuffer = await builder.build({
+  // Using the new API. The result carries the node buffer and the mapping
+  // from sorted leaf positions back to original splat indices.
+  const { bvhNodesBuffer: bvhBuffer, sortedIndices } = await builder.build({
     centerBuffer,
     count: numSplats,
     boundsBuffer
   });
 
-  // 3. Setup Raycaster
+  // 3. Setup Raycaster and install the permutation so hit.splatIndex refers
+  // to the original splat, not its sorted position.
   const raycaster = new SplatRaycaster(device, bvhBuffer);
+  raycaster.setIndexMapping(sortedIndices);
 
   // 4. Hook into Three.js raycasting
   const threeRaycaster = new THREE.Raycaster();

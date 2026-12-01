@@ -78,13 +78,26 @@ A final compute shader dispatches $N-1$ threads (one for each internal node of t
 
 ### `BVHBuilder.build(splats)`
 Builds the Linear Bounding Volume Hierarchy from a GPU buffer of splat centers.
+Returns a `BVHBuildResult` object containing the node buffer **and** the
+sorted-position → original-splat-index permutation (the GPU reorders splats by
+Morton code while building, so leaf positions are sorted positions):
+
 ```typescript
-const bvhTreeBuffer = await builder.build({
+const { bvhNodesBuffer, sortedIndicesBuffer, sortedIndices, count } = await builder.build({
   centerBuffer: splatCentersBuffer,
   count: numSplats,
   boundsBuffer: sceneBoundsBuffer
 });
+
+// sortedIndices[k] is the original splat index of the leaf at sorted position k.
+const originalSplatIndex = sortedIndices[sortedLeafPosition];
 ```
+
+> **Breaking change:** `build`/`buildHierarchy` previously returned a bare
+> `GPUBuffer`. They now return `BVHBuildResult`; read the old value from
+> `result.bvhNodesBuffer`. The two returned buffers are owned by the caller —
+> the builder never destroys them. All internal scratch buffers are destroyed
+> before the call settles, including on failure.
 
 ### `BVHBuilder.query(ray)`
 Performs a fast GPU-accelerated ray intersection against the BVH.
@@ -115,14 +128,16 @@ import { BVHBuilder, SplatRaycaster } from 'splat-bvh-core';
 
 // 1. Build the tree on the GPU
 const builder = new BVHBuilder(device);
-const bvhBuffer = await builder.build({
+const { bvhNodesBuffer, sortedIndices } = await builder.build({
   centerBuffer: mySplatCenters,
   count: 5_000_000,
   boundsBuffer: mySceneBounds
 });
 
-// 2. Setup Raycaster
-const raycaster = new SplatRaycaster(device, bvhBuffer);
+// 2. Setup Raycaster. The builder already installed `sortedIndices` internally,
+//    so hits report original splat indices rather than sorted positions.
+const raycaster = new SplatRaycaster(device, bvhNodesBuffer);
+raycaster.setIndexMapping(sortedIndices);
 const threeRaycaster = new THREE.Raycaster();
 
 // 3. Hook into standard Three.js events
@@ -153,8 +168,8 @@ const numSplats = 5_000_000;
 const builder = new BVHBuilder(device, { debug: true });
 
 // Triggers the Morton -> Sort -> Build pipeline.
-// Returns a GPUBuffer containing the structured binary tree.
-const bvhTreeBuffer = await builder.buildHierarchy(
+// Returns a BVHBuildResult: the node buffer plus the sorted index mapping.
+const { bvhNodesBuffer: bvhTreeBuffer, sortedIndices } = await builder.buildHierarchy(
   splatCentersBuffer, 
   numSplats, 
   sceneBoundsBuffer
@@ -167,6 +182,8 @@ const bvhTreeBuffer = await builder.buildHierarchy(
 import { SplatRaycaster } from 'splat-bvh-core';
 
 const raycaster = new SplatRaycaster(device, bvhTreeBuffer);
+// Translate sorted leaf positions back into original splat indices.
+raycaster.setIndexMapping(sortedIndices);
 
 // Convert mouse click to 3D ray
 const hit = await raycaster.intersectRay({
@@ -175,9 +192,16 @@ const hit = await raycaster.intersectRay({
 });
 
 if (hit) {
+  // hit.splatIndex is always an ORIGINAL splat index, never a sorted position.
   console.log(`Hit splat #${hit.splatIndex} at distance ${hit.distance}`);
 }
 ```
+
+`SplatRaycaster` resolves every hit through the mapping installed via
+`setIndexMapping` (`sortedToOriginal[sortedPosition]`). Without a mapping it
+reports traversal positions directly, so existing callers keep working. An
+explicit third argument to `intersectRay(ray, positions, sortedToOriginal)`
+overrides the instance mapping for a single call.
 
 ---
 
