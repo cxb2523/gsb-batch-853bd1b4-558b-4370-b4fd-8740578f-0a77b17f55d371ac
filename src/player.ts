@@ -46,13 +46,17 @@ export class IVLabsPlayer {
   private liveSyncRole: 'host' | 'participant';
   private liveSyncDriftToleranceSeconds: number;
   private liveSyncConnected = false;
+  private destroyed = false;
   private applyingRemoteSegment = false;
   private suppressNextPlayBroadcast = false;
   private suppressNextPauseBroadcast = false;
+  private suppressNextSeekBroadcast = false;
   private suppressPlayBroadcastTimer?: ReturnType<typeof setTimeout>;
   private suppressPauseBroadcastTimer?: ReturnType<typeof setTimeout>;
-  private expectedRemoteSeek?: number;
+  private suppressSeekBroadcastTimer?: ReturnType<typeof setTimeout>;
+  private expectedRemoteSeek?: { time: number; sequence: number };
   private latestLiveState?: LiveRoomState;
+  private latestLiveStateSequence = 0;
   private liveSyncEventListeners = new Set<(event: LiveSyncEvent) => void>();
   private liveSyncStatusListeners = new Set<(event: LiveSyncStatusEvent) => void>();
   private subtitlesManager?: SubtitlesManager;
@@ -138,19 +142,41 @@ export class IVLabsPlayer {
       );
     }
     this.segmentManager.onSegmentChange((from, to, mainVideoTimestamp, isPlaying) => {
+      if (this.destroyed) return;
       this.timelineDebugger?.recordSegment(from, to);
-      if (this.liveSyncRole === 'host' && !this.applyingRemoteSegment) {
+      if (this.applyingRemoteSegment) {
+        // A remote snapshot triggered this source switch. The play / seeked
+        // events the element emits while settling must never be re-broadcast
+        // as host events, otherwise the host loops its own echo back out.
+        this.suppressPlayBroadcastOnce();
+        this.suppressPauseBroadcastOnce();
+        this.suppressSeekBroadcastOnce();
+        return;
+      }
+      if (this.liveSyncRole === 'host') {
         if (this.mediaSourcesMatch(to, this.config.videoUrl ?? '')) {
+          // Returning to the main video after a segment: the resume play event
+          // is already represented by this seek sync (isPlaying), so suppress
+          // it to avoid a redundant broadcast.
+          this.suppressPlayBroadcastOnce();
+          this.suppressSeekBroadcastOnce();
           this.publishPlaybackSync('seek', {
             videoUrl: to,
             videoTimestamp: mainVideoTimestamp ?? this.videoElement.currentTime,
-            isPlaying,
+            isPlaying: isPlaying ?? !this.videoElement.paused,
           });
         } else {
+          // Local host branch switch: the single segment sync below is the
+          // authoritative broadcast. Suppress the element's settling play /
+          // seeked events so they cannot produce loopback broadcasts.
+          this.suppressPlayBroadcastOnce();
+          this.suppressPauseBroadcastOnce();
+          this.suppressSeekBroadcastOnce();
           this.publishPlaybackSync('segment', {
             segmentUrl: to,
-            mainVideoTimestamp: mainVideoTimestamp ?? this.videoElement.currentTime,
-            isPlaying,
+            mainVideoUrl: this.config.videoUrl,
+            mainVideoTimestamp: mainVideoTimestamp ?? this.segmentManager.getMainVideoCurrentTime(),
+            isPlaying: isPlaying ?? !this.videoElement.paused,
           });
         }
       }
@@ -243,6 +269,7 @@ export class IVLabsPlayer {
     });
 
     this.videoElement.addEventListener('play', () => {
+      if (this.destroyed) return;
       this.transitionState('playing');
       this.timelineDebugger?.recordPlaybackEvent('play');
       this.analytics.track('VIDEO_STARTED', {
@@ -257,6 +284,7 @@ export class IVLabsPlayer {
     });
 
     this.videoElement.addEventListener('pause', () => {
+      if (this.destroyed) return;
       if (!this.pauseForInteraction) this.transitionState('idle');
       this.timelineDebugger?.recordPlaybackEvent('pause');
       this.analytics.track('VIDEO_PAUSED', {
@@ -271,16 +299,26 @@ export class IVLabsPlayer {
     });
 
     this.videoElement.addEventListener('seeked', () => {
+      if (this.destroyed) return;
       if (this.expectedRemoteSeek !== undefined) {
-        const isRemoteSeek =
-          Math.abs(this.videoElement.currentTime - this.expectedRemoteSeek) < 0.1;
-        this.expectedRemoteSeek = undefined;
-        if (isRemoteSeek) return;
+        const expected = this.expectedRemoteSeek;
+        if (expected.sequence === this.latestLiveStateSequence) {
+          this.expectedRemoteSeek = undefined;
+        }
+        // Seeks driven by remote snapshots — including late echoes of
+        // superseded snapshots — must never be re-broadcast as host seeks.
+        return;
+      }
+      if (this.suppressNextSeekBroadcast) {
+        // Spurious seeked emitted while a source switch is settling.
+        this.clearSeekBroadcastSuppression();
+        return;
       }
       if (this.liveSyncRole === 'host') this.publishPlaybackSync('seek');
     });
 
     this.videoElement.addEventListener('ended', () => {
+      if (this.destroyed) return;
       this.transitionState('ended');
       this.timelineDebugger?.recordPlaybackEvent('ended');
       this.analytics.track('VIDEO_ENDED', {
@@ -290,6 +328,7 @@ export class IVLabsPlayer {
     });
 
     this.videoElement.addEventListener('error', () => {
+      if (this.destroyed) return;
       this.transitionState('error');
       this.timelineDebugger?.recordPlaybackEvent('error');
     });
@@ -347,6 +386,7 @@ export class IVLabsPlayer {
   }
 
   private handleLiveSyncEvent(event: LiveSyncEvent): void {
+    if (this.destroyed) return;
     this.liveSyncEventListeners.forEach((listener) => {
       try {
         listener(event);
@@ -356,8 +396,7 @@ export class IVLabsPlayer {
     });
 
     if (event.type === 'room:state') {
-      this.latestLiveState = event.payload;
-      this.applyLiveState(event.payload);
+      this.ingestLiveState(event.payload);
     } else if (event.type === 'playback:sync' && this.liveSyncRole !== 'host') {
       const state: LiveRoomState = {
         ...event.payload,
@@ -365,23 +404,47 @@ export class IVLabsPlayer {
           ? { segmentUrl: event.payload.segmentUrl }
           : {}),
       };
-      this.latestLiveState = state;
-      this.applyLiveState(state);
+      this.ingestLiveState(state);
     }
   }
 
-  private applyLiveState(state: LiveRoomState, force = false): void {
+  /**
+   * Registers a room snapshot as the newest authority and applies it. Every
+   * snapshot gets a monotonically increasing sequence; async callbacks
+   * captured under an older sequence become no-ops, so a snapshot whose
+   * metadata is still loading can never overwrite a newer one.
+   */
+  private ingestLiveState(state: LiveRoomState): void {
+    if (this.destroyed) return;
+    this.latestLiveStateSequence += 1;
+    this.latestLiveState = state;
+    this.applyLiveState(state, false, this.latestLiveStateSequence);
+  }
+
+  private applyLiveState(state: LiveRoomState, force: boolean, sequence?: number): void {
+    if (this.destroyed) return;
+    const snapshotSequence = sequence ?? this.latestLiveStateSequence;
+    const isCurrent = (): boolean =>
+      !this.destroyed &&
+      this.latestLiveState === state &&
+      snapshotSequence === this.latestLiveStateSequence;
+
     let sourceChanged = false;
     if (state.segmentUrl) {
-      const mainVideoUrl = state.mainVideoUrl ?? this.config.videoUrl ?? this.videoElement.src;
+      // A remote segment snapshot must always carry the main-video URL and
+      // timestamp; fall back to the configured main video / existing restore
+      // point rather than silently resetting progress to zero.
+      const mainVideoUrl =
+        state.mainVideoUrl ??
+        this.segmentManager.getMainVideoSrc() ??
+        this.config.videoUrl ??
+        this.videoElement.src;
+      const mainVideoTimestamp =
+        state.mainVideoTimestamp ?? this.segmentManager.getMainVideoCurrentTime();
       sourceChanged = !this.mediaSourcesMatch(this.videoElement.src, state.segmentUrl);
       this.applyingRemoteSegment = true;
       try {
-        this.segmentManager.syncSegment(
-          state.segmentUrl,
-          mainVideoUrl,
-          state.mainVideoTimestamp ?? 0,
-        );
+        this.segmentManager.syncSegment(state.segmentUrl, mainVideoUrl, mainVideoTimestamp);
       } finally {
         this.applyingRemoteSegment = false;
       }
@@ -397,30 +460,37 @@ export class IVLabsPlayer {
 
     if (sourceChanged) {
       if (!this.videoElement.paused) this.suppressPauseBroadcastOnce();
+      if (state.isPlaying) this.suppressPlayBroadcastOnce();
+      this.suppressSeekBroadcastOnce();
       this.videoElement.addEventListener(
         'loadedmetadata',
         () => {
-          if (this.latestLiveState === state) {
-            if (state.segmentUrl) this.suppressPlayBroadcastOnce();
-            this.applyLivePlaybackPosition(state, true);
-          }
+          // Only the newest snapshot may position the element. An older
+          // snapshot's metadata arriving late is discarded entirely.
+          if (!isCurrent()) return;
+          if (state.segmentUrl) this.suppressPlayBroadcastOnce();
+          this.applyLivePlaybackPosition(state, true, snapshotSequence);
         },
         { once: true },
       );
       return;
     }
-    this.applyLivePlaybackPosition(state, force);
+    this.applyLivePlaybackPosition(state, force, snapshotSequence);
   }
 
-  private applyLivePlaybackPosition(state: LiveRoomState, force: boolean): void {
+  private applyLivePlaybackPosition(state: LiveRoomState, force: boolean, sequence: number): void {
+    if (this.destroyed || sequence !== this.latestLiveStateSequence) return;
     const now = this.getServerTimestamp();
     const targetTime =
       state.videoTimestamp +
       (state.isPlaying ? Math.max(0, now - state.serverTimestamp) / 1000 : 0);
     const drift = Math.abs(targetTime - this.videoElement.currentTime);
 
+    // Remote positioning always wins on a forced apply; otherwise only
+    // correct drift beyond the configured tolerance. The threshold must never
+    // skip a seek issued by an authoritative source switch (force === true).
     if (force || drift > this.liveSyncDriftToleranceSeconds) {
-      this.expectedRemoteSeek = targetTime;
+      this.expectedRemoteSeek = { time: targetTime, sequence };
       this.videoElement.currentTime = targetTime;
     }
 
@@ -442,6 +512,7 @@ export class IVLabsPlayer {
   }
 
   private suppressPlayBroadcastOnce(): void {
+    if (this.destroyed) return;
     this.suppressNextPlayBroadcast = true;
     if (this.suppressPlayBroadcastTimer !== undefined) {
       clearTimeout(this.suppressPlayBroadcastTimer);
@@ -460,6 +531,7 @@ export class IVLabsPlayer {
   }
 
   private suppressPauseBroadcastOnce(): void {
+    if (this.destroyed) return;
     this.suppressNextPauseBroadcast = true;
     if (this.suppressPauseBroadcastTimer !== undefined) {
       clearTimeout(this.suppressPauseBroadcastTimer);
@@ -477,6 +549,25 @@ export class IVLabsPlayer {
     }
   }
 
+  private suppressSeekBroadcastOnce(): void {
+    if (this.destroyed) return;
+    this.suppressNextSeekBroadcast = true;
+    if (this.suppressSeekBroadcastTimer !== undefined) {
+      clearTimeout(this.suppressSeekBroadcastTimer);
+    }
+    this.suppressSeekBroadcastTimer = setTimeout(() => {
+      this.clearSeekBroadcastSuppression();
+    }, 1_000);
+  }
+
+  private clearSeekBroadcastSuppression(): void {
+    this.suppressNextSeekBroadcast = false;
+    if (this.suppressSeekBroadcastTimer !== undefined) {
+      clearTimeout(this.suppressSeekBroadcastTimer);
+      this.suppressSeekBroadcastTimer = undefined;
+    }
+  }
+
   private mediaSourcesMatch(currentSource: string, targetSource: string): boolean {
     if (currentSource === targetSource) return true;
     try {
@@ -491,16 +582,19 @@ export class IVLabsPlayer {
 
   private publishPlaybackSync(
     action: LivePlaybackSync['action'],
-    extra: Pick<
-      LivePlaybackSync,
-      | 'segmentUrl'
-      | 'videoUrl'
-      | 'videoTimestamp'
-      | 'mainVideoUrl'
-      | 'mainVideoTimestamp'
-      | 'isPlaying'
+    extra: Partial<
+      Pick<
+        LivePlaybackSync,
+        | 'segmentUrl'
+        | 'videoUrl'
+        | 'videoTimestamp'
+        | 'mainVideoUrl'
+        | 'mainVideoTimestamp'
+        | 'isPlaying'
+      >
     > = {},
   ): void {
+    if (this.destroyed) return;
     this.publishLiveMessage({
       type: 'playback:sync',
       payload: {
@@ -510,8 +604,11 @@ export class IVLabsPlayer {
         isPlaying: extra.isPlaying ?? !this.videoElement.paused,
         ...(action === 'segment'
           ? {
-              mainVideoUrl: this.config.videoUrl,
-              mainVideoTimestamp: extra.mainVideoTimestamp ?? this.videoElement.currentTime,
+              // Segment snapshots always carry the main-video restore point so
+              // participants can return to the host's main-video position.
+              mainVideoUrl: extra.mainVideoUrl ?? this.config.videoUrl,
+              mainVideoTimestamp:
+                extra.mainVideoTimestamp ?? this.segmentManager.getMainVideoCurrentTime(),
             }
           : {}),
         ...extra,
@@ -524,7 +621,7 @@ export class IVLabsPlayer {
   }
 
   private publishLiveMessage(message: LiveSyncClientMessage): void {
-    if (!this.liveSyncAdapter) return;
+    if (this.destroyed || !this.liveSyncAdapter) return;
     try {
       void Promise.resolve(this.liveSyncAdapter.send(message)).catch((error: unknown) => {
         console.error(
@@ -568,17 +665,20 @@ export class IVLabsPlayer {
 
   /** Plays the video. */
   public play(): void {
+    if (this.destroyed) return;
     this.videoElement.play();
   }
 
   /** Pauses the video. */
   public pause(): void {
+    if (this.destroyed) return;
     this.videoElement.pause();
   }
 
   /** Applies the latest room snapshot immediately, regardless of the drift threshold. */
   public syncToLive(): void {
-    if (this.latestLiveState) this.applyLiveState(this.latestLiveState, true);
+    if (this.destroyed || !this.latestLiveState) return;
+    this.applyLiveState(this.latestLiveState, true);
   }
 
   /** Subscribes to normalized live room events such as poll tallies and presence updates. */
@@ -595,6 +695,9 @@ export class IVLabsPlayer {
 
   /** Publishes an optional application-level live event, such as a reaction or presence update. */
   public sendLiveSyncMessage(message: LiveSyncClientMessage): Promise<void> {
+    if (this.destroyed) {
+      return Promise.reject(new Error('The player has been destroyed.'));
+    }
     if (!this.liveSyncAdapter) {
       return Promise.reject(new Error('Live sync is not configured for this player.'));
     }
@@ -662,13 +765,22 @@ export class IVLabsPlayer {
 
   /** Cleans up the player, removes listeners and resets state. */
   public destroy(): void {
+    if (this.destroyed) return;
     console.log('IVLabsPlayer destroy() called.');
+    // Flip the flag first and invalidate the snapshot sequence so every
+    // in-flight snapshot, media callback, and suppression timer that lands
+    // afterwards becomes a no-op and can no longer touch the element.
+    this.destroyed = true;
+    this.latestLiveStateSequence += 1;
+    this.expectedRemoteSeek = undefined;
+    this.latestLiveState = undefined;
     this.cueHandler.destroy();
     this.interactionManager.destroy();
     this.timelineDebugger?.destroy();
     this.segmentManager.destroy();
     this.clearPlayBroadcastSuppression();
     this.clearPauseBroadcastSuppression();
+    this.clearSeekBroadcastSuppression();
     if (this.liveSyncAdapter) {
       try {
         void Promise.resolve(this.liveSyncAdapter.disconnect()).catch((error: unknown) => {
