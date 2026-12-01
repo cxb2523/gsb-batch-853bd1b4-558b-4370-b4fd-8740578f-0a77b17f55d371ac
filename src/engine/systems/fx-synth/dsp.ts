@@ -139,9 +139,6 @@ export function biquadFilter(
   return buf;
 }
 
-let sweepZ1 = 0;
-let sweepZ2 = 0;
-
 /** Time-varying biquad filter with optional multi-pass warm-up (for seamless loops). */
 export function biquadFilterSweep(
   buf: Float32Array,
@@ -152,17 +149,26 @@ export function biquadFilterSweep(
   passes = 1,
 ): Float32Array {
   const len = buf.length;
-  for (let pass = 0; pass < passes; pass += 1) {
-    let z1 = pass > 0 ? sweepZ1 : 0;
-    let z2 = pass > 0 ? sweepZ2 : 0;
+  const passCount = Number.isFinite(passes) ? Math.max(1, Math.floor(passes)) : 1;
+  // Every pass must filter the untouched input. Snapshot it once so the final
+  // pass can write into `buf` without warm-up passes ever reading its own output.
+  const source = passCount > 1 ? Float32Array.from(buf) : buf;
+
+  // The filter state is local to this call: it starts from silence, so leakage
+  // from an earlier, unrelated sweep can never shift the first samples here.
+  // Between passes it carries over on purpose, so the last pass begins with the
+  // steady-state state the loop would have at its wrap point.
+  let z1 = 0;
+  let z2 = 0;
+  for (let pass = 0; pass < passCount; pass += 1) {
     let coeffs: [number, number, number, number, number] = [0, 0, 0, 0, 0];
-    const write = pass === passes - 1;
+    const write = pass === passCount - 1;
     for (let i = 0; i < len; i += 1) {
       if ((i & 31) === 0) {
         const frac = i / len;
         coeffs = biquadCoeffs(type, freq(frac), typeof q === 'function' ? q(frac) : q, sampleRate);
       }
-      const input = buf[i] ?? 0;
+      const input = source[i] ?? 0;
       const output = coeffs[0] * input + z1;
       z1 = coeffs[1] * input - coeffs[3] * output + z2;
       z2 = coeffs[2] * input - coeffs[4] * output;
@@ -170,8 +176,6 @@ export function biquadFilterSweep(
         buf[i] = output;
       }
     }
-    sweepZ1 = z1;
-    sweepZ2 = z2;
   }
   return buf;
 }

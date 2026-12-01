@@ -14,10 +14,13 @@ import {
 } from './bank';
 import {
   biquadFilter,
+  biquadFilterSweep,
   createRng,
   crossfadeTrim,
+  expoCurve,
   hashName,
   mixCircular,
+  noiseBuffer,
   peakAbs,
   tanhLimit,
 } from './dsp';
@@ -257,5 +260,112 @@ describe('fx-synth DSP & bank', () => {
     expect(silent.names.length).toBe(64);
     expect(fxRenderSound('nonexistent_sound')).toBeNull();
     expect(fxRenderSoundAsync('nonexistent_sound')).toBeNull();
+  });
+});
+
+/** RMS over `[from, to)`; used to compare loop head/tail energy without sign bias. */
+function rms(ch: Float32Array, from: number, to: number): number {
+  let energy = 0;
+  for (let i = from; i < to; i += 1) energy += (ch[i] ?? 0) ** 2;
+  return Math.sqrt(energy / Math.max(1, to - from));
+}
+
+/** Deterministic periodic signal: harmonics of `baseFreq` complete whole cycles per buffer. */
+function harmonicLoop(sampleRate: number, dur: number, baseFreq: number): Float32Array {
+  const len = Math.round(sampleRate * dur);
+  const buf = new Float32Array(len);
+  for (let i = 0; i < len; i += 1) {
+    let sum = 0;
+    for (let h = 1; h <= 5; h += 1) {
+      sum += Math.sin((2 * Math.PI * baseFreq * h * i) / sampleRate) / h;
+    }
+    buf[i] = sum * 0.5;
+  }
+  return buf;
+}
+
+describe('biquadFilterSweep (state isolation & loop warm-up)', () => {
+  const SR = 16_000;
+
+  it('does not leak filter state between consecutive, unrelated sweeps', () => {
+    const input = noiseBuffer(SR, 0.4, createRng(101));
+    const expected = biquadFilterSweep(
+      Float32Array.from(input),
+      'bp',
+      expoCurve(2_600, 420),
+      1.8,
+      SR,
+    );
+
+    // A loud, high-Q, wide-range sweep in between must not perturb the next call.
+    const loud = noiseBuffer(SR, 0.4, createRng(202));
+    biquadFilterSweep(loud, 'lp', expoCurve(120, 16_000, 2), 6, SR, 4);
+    biquadFilterSweep(noiseBuffer(SR, 0.6, createRng(303)), 'hp', expoCurve(6_000, 90), 3, SR, 3);
+
+    const actual = biquadFilterSweep(
+      Float32Array.from(input),
+      'bp',
+      expoCurve(2_600, 420),
+      1.8,
+      SR,
+    );
+    expect(Array.from(actual)).toEqual(Array.from(expected));
+    // The very first samples already carry the full transient of this call alone.
+    expect(actual[0]).toBeCloseTo(expected[0] ?? 0, 12);
+  });
+
+  it('is sample-for-sample deterministic across repeated calls', () => {
+    const input = noiseBuffer(SR, 0.35, createRng(404));
+    const sweep = (): Float32Array =>
+      biquadFilterSweep(Float32Array.from(input), 'bp', expoCurve(3_000, 500, 0.8), 2.5, SR, 2);
+
+    const first = sweep();
+    // Interleave unrelated sweeps of different shapes between the repeats.
+    biquadFilterSweep(noiseBuffer(SR, 0.2, createRng(505)), 'hp', () => 1_200, 0.7, SR);
+    const second = sweep();
+    biquadFilterSweep(noiseBuffer(SR, 0.2, createRng(606)), 'lp', () => 300, 4, SR, 5);
+    const third = sweep();
+
+    expect(Array.from(second)).toEqual(Array.from(first));
+    expect(Array.from(third)).toEqual(Array.from(first));
+  });
+
+  it('warm-up passes read pristine input (no pass sees an earlier pass output)', () => {
+    const input = noiseBuffer(SR, 0.3, createRng(707));
+    const single = biquadFilterSweep(Float32Array.from(input), 'lp', () => 220, 0.7, SR, 1);
+    const warmed = biquadFilterSweep(Float32Array.from(input), 'lp', () => 220, 0.7, SR, 3);
+    // Past the transient region the two must agree exactly: extra passes may only
+    // change how the filter starts, never the steady-state samples.
+    const from = Math.round(input.length * 0.2);
+    for (let i = from; i < input.length; i += 1) {
+      expect(warmed[i]).toBeCloseTo(single[i] ?? 0, 5);
+    }
+    // Two passes on the same pristine snapshot are byte-identical to the shared call.
+    const a = biquadFilterSweep(Float32Array.from(input), 'bp', () => 900, 1.2, SR, 2);
+    const b = biquadFilterSweep(Float32Array.from(input), 'bp', () => 900, 1.2, SR, 2);
+    expect(Array.from(a)).toEqual(Array.from(b));
+  });
+
+  it('leaves the loop head and tail at comparable energy after warm-up', () => {
+    const dur = 0.5;
+    const win = Math.round(SR * 0.05); // 50 ms windows at either side of the loop point
+    const base = harmonicLoop(SR, dur, 150);
+
+    // A high-Q sweep with a single pass collapses the head (cold start) but a warm
+    // start brings the first window up to the same level as the last one.
+    const cold = biquadFilterSweep(Float32Array.from(base), 'bp', () => 150, 20, SR, 1);
+    const warm = biquadFilterSweep(Float32Array.from(base), 'bp', () => 150, 20, SR, 2);
+    const coldHead = rms(cold, 0, win);
+    const coldTail = rms(cold, cold.length - win, cold.length);
+    expect(
+      Math.max(coldHead, coldTail) / Math.max(1e-9, Math.min(coldHead, coldTail)),
+    ).toBeGreaterThan(1.5);
+
+    const head = rms(warm, 0, win);
+    const tail = rms(warm, warm.length - win, warm.length);
+    expect(head).toBeGreaterThan(0);
+    expect(tail).toBeGreaterThan(0);
+    // Head and tail energy within 15% of each other → no audible seam.
+    expect(Math.abs(head - tail) / Math.max(head, tail)).toBeLessThan(0.15);
   });
 });
