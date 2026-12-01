@@ -1,4 +1,4 @@
-import { averageBlocks, blockGrid, blockSizeBucket, fitWithin, pixelatedFileName, saveSize } from './pixelate-math.js?v=4';
+import { averageBlocks, blockGrid, blockSizeBucket, clampBlockSize, fitWithin, pixelatedFileName, saveSize } from './pixelate-math.js?v=5';
 
 const canvas = document.getElementById('canvas');
 const context = canvas.getContext('2d');
@@ -12,24 +12,42 @@ const status = document.getElementById('status');
 const source = document.createElement('canvas');
 const sourceContext = source.getContext('2d', { willReadFrequently: true });
 let sourcePixels = null;
+
 // The small grid of blocks, one pixel per block, stretched back up without smoothing.
+// Preview and Save PNG both draw from this one canvas, and it is rebuilt as soon as the
+// block size changes, so a download never uses a grid left over from an earlier render.
 const grid = document.createElement('canvas');
 const gridContext = grid.getContext('2d');
+// The block size grid was built for, so Save can tell if the slider moved since.
+let renderedBlockSize = 0;
 
 let fileName = 'lil-bub.jpg';
 // The original picture's size, so Save PNG can write it at full resolution.
 let originalWidth = 0;
 let originalHeight = 0;
 
+// Every pick or clear bumps this. A load whose number is not the newest must not touch the
+// canvas, file name, original size or status; it only releases its decoded bitmap.
+let loadId = 0;
+// The id of the load still decoding, or null. Save stays off until it settles.
+let pendingLoadId = null;
+
+function updateDownloadButton() {
+  downloadButton.disabled = !sourcePixels || pendingLoadId !== null;
+}
+
 function render() {
-  if (!sourcePixels) return;
-  const blockSize = Number(blockSizeInput.value);
+  const blockSize = clampBlockSize(blockSizeInput.value);
+  blockSizeInput.value = String(blockSize);
   blockSizeOutput.value = `${blockSize}px`;
+  if (!sourcePixels) return;
   const { columns, rows } = blockGrid(source.width, source.height, blockSize);
+  const blocks = averageBlocks(sourcePixels, source.width, source.height, columns, rows);
   grid.width = columns;
   grid.height = rows;
-  const blocks = averageBlocks(sourcePixels, source.width, source.height, columns, rows);
   gridContext.putImageData(new ImageData(blocks, columns, rows), 0, 0);
+  // Only claim the new size once the grid it describes is fully written.
+  renderedBlockSize = blockSize;
   canvas.width = source.width;
   canvas.height = source.height;
   context.imageSmoothingEnabled = false;
@@ -46,32 +64,45 @@ function useImage(image, name) {
   originalHeight = image.height;
   fileName = name;
   canvas.setAttribute('aria-label', `${name}, pixelated`);
-  downloadButton.disabled = false;
   render();
+  updateDownloadButton();
 }
 
 // After a file that can't be used: drop the old picture so Save can't write it by mistake.
 function clearImage(message) {
+  pendingLoadId = null;
   sourcePixels = null;
+  renderedBlockSize = 0;
   context.clearRect(0, 0, canvas.width, canvas.height);
   canvas.setAttribute('aria-label', 'No picture loaded');
-  downloadButton.disabled = true;
+  updateDownloadButton();
   status.textContent = message;
 }
 
 async function loadFile(file) {
+  const requestId = ++loadId;
   if (!file.type.startsWith('image/')) {
     clearImage(`${file.name} isn't an image. Pick a JPEG, PNG, WebP or GIF.`);
     return;
   }
+  pendingLoadId = requestId;
+  updateDownloadButton();
   try {
     // Decodes the file as an image only; nothing in it is ever run or uploaded.
     const image = await createImageBitmap(file);
+    if (requestId !== loadId) {
+      // A newer pick (or a clear) came in while this one decoded. Drop it.
+      image.close();
+      return;
+    }
     useImage(image, file.name);
     image.close();
+    pendingLoadId = null;
+    updateDownloadButton();
     status.textContent = `Pixelating ${file.name}`;
     window.plausible?.('Photo Loaded');
   } catch (error) {
+    if (requestId !== loadId) return;
     clearImage(`Couldn't open ${file.name} as an image (${error.message}).`);
   }
 }
@@ -87,6 +118,8 @@ blockSizeInput.addEventListener('input', render);
 // so the blocks look the same as on screen, just with more pixels each.
 downloadButton.addEventListener('click', () => {
   if (!sourcePixels) return;
+  // If the slider was changed without an input event, catch the grid up first.
+  if (renderedBlockSize !== clampBlockSize(blockSizeInput.value)) render();
   const { width, height, capped } = saveSize(originalWidth, originalHeight);
   const output = document.createElement('canvas');
   output.width = width;
@@ -107,14 +140,18 @@ downloadButton.addEventListener('click', () => {
     status.textContent = capped
       ? `Saved at ${width}×${height}, the largest size this page saves (your photo is ${originalWidth}×${originalHeight}).`
       : `Saved ${link.download} at ${width}×${height}.`;
-    window.plausible?.('Download', { props: { block_size: blockSizeBucket(Number(blockSizeInput.value)) } });
+    window.plausible?.('Download', { props: { block_size: blockSizeBucket(renderedBlockSize) } });
   }, 'image/png');
 });
 
 const demo = new Image();
-demo.addEventListener('load', () => useImage(demo, 'lil-bub.jpg'));
+// The example picture only fills the page if no pick has superseded it.
+const demoLoadId = loadId;
+demo.addEventListener('load', () => {
+  if (loadId === demoLoadId) useImage(demo, 'lil-bub.jpg');
+});
 demo.addEventListener('error', () => {
-  status.textContent = 'The example picture failed to load. Choose your own photo above.';
+  if (loadId === demoLoadId) status.textContent = 'The example picture failed to load. Choose your own photo above.';
 });
 demo.src = 'img/lil-bub.jpg';
 

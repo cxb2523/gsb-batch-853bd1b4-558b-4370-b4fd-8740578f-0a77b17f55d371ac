@@ -34,6 +34,18 @@ export function saveSize(width, height, maxSide = MAX_SAVE_SIDE, maxArea = MAX_S
   return { ...size, capped: size.width !== width || size.height !== height };
 }
 
+// The slider offers these block sizes, in pixels.
+export const MIN_BLOCK_SIZE = 1;
+export const MAX_BLOCK_SIZE = 120;
+
+// Keeps a block size inside the slider's range so a stray value can't make the grid
+// empty. A missing or non-numeric value falls back to the smallest block.
+export function clampBlockSize(blockSize) {
+  const size = Number(blockSize);
+  if (!Number.isFinite(size)) return MIN_BLOCK_SIZE;
+  return Math.min(MAX_BLOCK_SIZE, Math.max(MIN_BLOCK_SIZE, size));
+}
+
 // How many blocks across and down a width x height image becomes when each block is
 // blockSize pixels square. At least one block each way, so huge blocks give one flat color.
 export function blockGrid(width, height, blockSize) {

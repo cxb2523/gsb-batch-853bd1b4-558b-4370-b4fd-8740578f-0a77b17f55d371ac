@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { averageBlocks, blockGrid, blockSizeBucket, fitWithin, pixelatedFileName, saveSize } from '../../site/js/pixelate-math.js';
+import { averageBlocks, blockGrid, blockSizeBucket, clampBlockSize, fitWithin, MAX_BLOCK_SIZE, MAX_SAVE_SIDE, MIN_BLOCK_SIZE, pixelatedFileName, saveSize } from '../../site/js/pixelate-math.js';
 
 test('fitWithin leaves small images alone', () => {
   assert.deepEqual(fitWithin(1280, 853, 2000), { width: 1280, height: 853 });
@@ -34,6 +34,34 @@ test('blockGrid never drops below one block', () => {
 test('blockGrid rejects block sizes under one', () => {
   assert.throws(() => blockGrid(100, 100, 0), RangeError);
   assert.throws(() => blockGrid(100, 100, Number.NaN), RangeError);
+});
+
+test('clampBlockSize holds block sizes to the slider range', () => {
+  assert.equal(MIN_BLOCK_SIZE, 1);
+  assert.equal(MAX_BLOCK_SIZE, 120);
+  assert.equal(clampBlockSize(0), 1);
+  assert.equal(clampBlockSize(-40), 1);
+  assert.equal(clampBlockSize(1), 1);
+  assert.equal(clampBlockSize(120), 120);
+  assert.equal(clampBlockSize(121), 120);
+  assert.equal(clampBlockSize(9999), 120);
+});
+
+test('clampBlockSize reads the slider string and falls back to one', () => {
+  assert.equal(clampBlockSize('24'), 24);
+  assert.equal(clampBlockSize('120'), 120);
+  assert.equal(clampBlockSize(''), 1);
+  assert.equal(clampBlockSize('nope'), 1);
+  assert.equal(clampBlockSize(Number.NaN), 1);
+});
+
+test('the slider range gives a grid of one block to every pixel', () => {
+  // Smallest block: one block per pixel of the working canvas.
+  assert.deepEqual(blockGrid(1280, 853, clampBlockSize(MIN_BLOCK_SIZE)), { columns: 1280, rows: 853 });
+  // Largest block: a single flat block at the top of the range.
+  assert.deepEqual(blockGrid(1280, 853, clampBlockSize(MAX_BLOCK_SIZE)), { columns: 11, rows: 7 });
+  // Anything past the range is clamped, not passed through as an empty grid.
+  assert.deepEqual(blockGrid(1280, 853, clampBlockSize(5000)), blockGrid(1280, 853, 120));
 });
 
 test('pixelatedFileName swaps the extension for -pixelated.png', () => {
@@ -72,6 +100,21 @@ test('saveSize caps the area for iOS canvases', () => {
   assert.ok(capped);
   assert.ok(width * height <= 16_777_216, `${width}x${height}`);
   assert.ok(Math.abs(width / height - 8000 / 6000) < 0.01);
+});
+
+test('saveSize at the side limit stays capped or not exactly on the boundary', () => {
+  // Exactly at the longest-side limit: saved as-is, not marked capped.
+  assert.deepEqual(saveSize(MAX_SAVE_SIDE, 4000, MAX_SAVE_SIDE, Infinity), { width: 8000, height: 4000, capped: false });
+  // One pixel over: scaled down and marked capped.
+  assert.deepEqual(saveSize(MAX_SAVE_SIDE + 1, 4000, MAX_SAVE_SIDE, Infinity), { width: 8000, height: 4000, capped: true });
+});
+
+test('saveSize never returns a zero side for a sliver photo', () => {
+  const size = saveSize(20000, 1);
+  assert.deepEqual(size, { width: 8000, height: 1, capped: true });
+  const area = saveSize(20000, 20000);
+  assert.ok(area.width >= 1 && area.height >= 1, `${area.width}x${area.height}`);
+  assert.ok(area.width * area.height <= 16_777_216);
 });
 
 test('blockSizeBucket groups block sizes at their edges', () => {
