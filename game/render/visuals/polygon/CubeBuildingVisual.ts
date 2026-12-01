@@ -138,10 +138,21 @@ function structureInputOf(input: BuildingVisualInput): BuildingVisualInput {
 // Cache key
 // ---------------------------------------------------------------------------
 
-// Geometry-only key: type+level+density+shape — the shared base for both keys.
+// Geometry-only key: type+level+density+lot shape+STRUCTURE rect.
+//
+// The structure rect is load-bearing: the massing path (and the shadow built
+// from it) sizes its boxes from `input.structureRect`, not from the lot. A
+// structure-grow tick mutates `building.structureRect` IN PLACE while the lot
+// footprint, anchor and building id all stay constant, so a key built only from
+// the lot shape would collide across the before/after states — the renderer
+// would then keep drawing the old outline/shadow over the enlarged structure.
+// Keying on the full structure rect forces a rebuild for every footprint change
+// (grow, merge, rebuild, bulldoze-replacement).
 function geometryKey(input: BuildingVisualInput): string {
   const shape = normalizeFootprint(input.footprint, input.anchor);
-  return `${input.type}:${input.level}:${input.density}:${shape}`;
+  const sr = input.structureRect;
+  const structure = `${sr.x},${sr.y},${sr.w},${sr.h}`;
+  return `${input.type}:${input.level}:${input.density}:${shape}:r${structure}`;
 }
 
 // Shadow key: geometry plus the massing seed — the shadow silhouette follows the
@@ -154,9 +165,10 @@ function shadowKey(input: BuildingVisualInput): string {
 // AND the massing seed, so buildings with different window-light patterns or
 // silhouettes don't share one cached context. The abandoned discriminator (:d/:o)
 // ensures occupied and derelict faces of identical geometry cache separately.
-// No facade-mode component is needed: geometryKey (type+level+density+shape) and
-// massingSeed together fully determine the massing plan, and each box's facade is
-// a deterministic function of that plan — not an independent input.
+// No facade-mode component is needed: geometryKey (type+level+density+shape+
+// structure rect) and massingSeed together fully determine the massing plan, and
+// each box's facade is a deterministic function of that plan — not an
+// independent input.
 function facesKey(input: BuildingVisualInput): string {
   const base = `${geometryKey(input)}:${wallVariant(input.buildingId)}`;
   return `${base}:s${windowSeed(input.buildingId)}:m${massingSeed(input.buildingId)}:${input.abandoned ? 'd' : 'o'}`;
@@ -626,9 +638,19 @@ export class CubeBuildingVisual implements BuildingVisual {
     const existingShadowGfx = this.shadowByFaces.get(wrapper);
 
     if (existingShadowGfx) {
-      existingShadowGfx.context = newShadowCtx ?? CubeBuildingVisual.emptyContext;
-      existingShadowGfx.position.set(screen.x, screen.y);
-      existingShadowGfx.zIndex = SHADOW_Z_OFFSET + zIndex;
+      if (newShadowCtx) {
+        existingShadowGfx.context = newShadowCtx;
+        existingShadowGfx.position.set(screen.x, screen.y);
+        existingShadowGfx.zIndex = SHADOW_Z_OFFSET + zIndex;
+      } else {
+        // The building no longer casts a shadow (level dropped to 0, or its
+        // massing plan became empty). Release the sibling Graphics entirely so
+        // no stale shadow remains in the parent — merely swapping in an empty
+        // context would leave an orphaned display object behind. destroy()
+        // removes it from its parent (Container.destroy → removeFromParent).
+        existingShadowGfx.destroy();
+        this.shadowByFaces.delete(wrapper);
+      }
     } else if (newShadowCtx) {
       // Level rose from 0: create the shadow sibling now.
       const shadowGfx = new Graphics();

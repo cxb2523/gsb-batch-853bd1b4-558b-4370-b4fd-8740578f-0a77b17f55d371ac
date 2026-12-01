@@ -305,9 +305,25 @@ export class TileRenderer {
   }
 
   /** Mount or update yard polygons for all lot (footprint) cells of a building.
-   * The cube (in buildingContainer) draws on top, so its inset margin reveals the yard underneath. */
+   * The cube (in buildingContainer) draws on top, so its inset margin reveals the yard underneath.
+   * Cells the lot no longer covers (in-place footprint/structure shrink, split, rebuild) have
+   * their Graphics released here — without this, an update that shrinks a lot would leave the
+   * old yard diamonds drawn on cells the building no longer owns. */
   private syncYardCellsForBuilding(building: Building, terrain: Terrain): void {
-    // Mount or update yards for all footprint cells.
+    const prefix = `${building.id}:`;
+    const liveKeys = new Set<string>();
+    for (const cell of building.footprint) liveKeys.add(`${building.id}:${cell.x}:${cell.y}`);
+
+    // Release yards for cells the building no longer occupies.
+    for (const key of this.yardByKey.keys()) {
+      if (key.startsWith(prefix) && !liveKeys.has(key)) {
+        const entry = this.yardByKey.get(key);
+        entry?.gfx.destroy();
+        this.yardByKey.delete(key);
+      }
+    }
+
+    // Mount or update yards for all current footprint cells.
     for (const cell of building.footprint) {
       const key = `${building.id}:${cell.x}:${cell.y}`;
       const existing = this.yardByKey.get(key);
