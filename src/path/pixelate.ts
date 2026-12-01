@@ -24,9 +24,13 @@ export type PixelateMode = 'overlap' | 'center' | 'full'
  *
  * - `corners`: Only where the outline turns.
  * - `cells`: At every corner of a cell along it, even on a straight stretch.
+ * - `grid`: At every corner of a cell along it, as `cells`, each on an intersection of the original
+ *   grid, so that a straight stretch along it keeps every corner rather than being merged into one
+ *   long edge. Every vertex is `origin` plus a whole number of `size` either way, and a diagonal or
+ *   curved outline comes out as it does with `cells`.
  * @category Options
  */
-export type PixelateAnchors = 'corners' | 'cells'
+export type PixelateAnchors = 'corners' | 'cells' | 'grid'
 
 /**
  * The options for {@link Path.pixelate}.
@@ -56,6 +60,8 @@ const MAX_CELLS_PER_SIDE = 10000
 const FLATNESS = 1e-4
 /** In cells: going no further than this into a cell does not count, which is well above `FLATNESS`. */
 const MARGIN = 1e-3
+/** In cells: how near to an intersection a point has to be, against `origin` and `size` leaving a rounding error. */
+const GRID_EPSILON = 1e-9
 
 type Edge = readonly [from: vec2, to: vec2]
 /** A run of filled cells in a row, from the first up to the last but one. */
@@ -312,6 +318,31 @@ function cornersOnly(outline: readonly [number, number][]): [number, number][] {
 }
 
 /**
+ * A closed outline going by unit steps, with every corner of a cell along it kept, as points on the
+ * intersections of the grid. Each axis goes by its own size, so that a vertex is `origin` plus a
+ * whole number of `size` either way, however wide or tall the cells are. A point within
+ * `GRID_EPSILON` of an intersection is moved onto it, but any further is left as it is, so that a
+ * straight stretch is never collapsed and the shape stays as `cells` has it.
+ */
+function gridAnchors(
+	outline: readonly [number, number][],
+	origin: vec2,
+	size: vec2
+): vec2[] {
+	const onGrid = (value: number, from: number, step: number) => {
+		const steps = Math.round((value - from) / step)
+		const snapped = from + steps * step
+		return Math.abs(snapped - value) <= GRID_EPSILON * step ? snapped : value
+	}
+	return outline.map(
+		([x, y]): vec2 => [
+			onGrid(origin[0] + x * size[0], origin[0], size[0]),
+			onGrid(origin[1] + y * size[1], origin[1], size[1]),
+		]
+	)
+}
+
+/**
  * Turns a shape into the cells of a grid, as if drawn in pixels. The grid goes on all sides of `cell`, with no end: each cell is that rectangle moved by a whole number of its width and height.
  *
  * A shape lying along the lines of the grid fills the same cells in every mode. So little as a thousandth of a cell over a line does not count. An open curve is filled as if closed by a straight line, and `overlap` also takes the cells that it runs through, so that a line with no area still comes out.
@@ -401,11 +432,18 @@ export function pixelate(
 
 	const curves: Curve[] = outlinesOf(runsByRow, top, left, cols).map(
 		outline => {
-			const points = anchors === 'cells' ? outline : cornersOnly(outline)
-			const vertices: Vertex[] = points.map(([x, y]) => ({
-				point: [origin[0] + x * size[0], origin[1] + y * size[1]] as vec2,
-				command: 'L',
-			}))
+			// `grid` keeps every corner of a cell along the outline, as `cells` does, and puts each
+			// on an intersection of the grid, so that a straight stretch is never merged into one edge.
+			const points: vec2[] =
+				anchors === 'grid'
+					? gridAnchors(outline, origin, size)
+					: (anchors === 'cells' ? outline : cornersOnly(outline)).map(
+							([x, y]): vec2 => [
+								origin[0] + x * size[0],
+								origin[1] + y * size[1],
+							]
+						)
+			const vertices: Vertex[] = points.map(point => ({point, command: 'L'}))
 			return {vertices, closed: true}
 		}
 	)

@@ -293,4 +293,125 @@ describe('pixelate', () => {
 			expect(pixelate({...Path.rect([0, 0], [10, 10]), attrs}, UNIT).attrs).toEqual(attrs)
 		})
 	})
+
+	describe('the grid anchors', () => {
+		const rect = Path.rect([0, 0], [30, 20])
+		const CELL: [[number, number], [number, number]] = [
+			[0, 0],
+			[20, 10],
+		]
+
+		const onGrid = (
+			result: Path,
+			[[ax, ay], [bx, by]]: [[number, number], [number, number]]
+		) => {
+			const [ox, oy] = [Math.min(ax, bx), Math.min(ay, by)]
+			const [w, h] = [Math.abs(bx - ax), Math.abs(by - ay)]
+			for (const {vertices} of result.curves) {
+				for (const {
+					point: [x, y],
+				} of vertices) {
+					expect((x - ox) / w).toBeCloseTo(Math.round((x - ox) / w))
+					expect((y - oy) / h).toBeCloseTo(Math.round((y - oy) / h))
+				}
+			}
+		}
+
+		it('keeps every corner of a cell along a straight stretch, as cells does', () => {
+			const grid = pixelate(rect, UNIT, {anchors: 'grid'})
+			expect(points(grid)).toEqual(
+				points(pixelate(rect, UNIT, {anchors: 'cells'}))
+			)
+			expect(points(grid)[0]).toEqual([
+				[0, 0],
+				[10, 0],
+				[20, 0],
+				[30, 0],
+				[30, 10],
+				[30, 20],
+				[20, 20],
+				[10, 20],
+				[0, 20],
+				[0, 10],
+			])
+		})
+
+		it('is the same as cells for a diagonal or a curved outline', () => {
+			const circle = Path.circle([53, 47], 31)
+			const diamond = Path.polygon([10, 0], [20, 10], [10, 20], [0, 10])
+			for (const shape of [circle, diamond]) {
+				expect(points(pixelate(shape, UNIT, {anchors: 'grid'}))).toEqual(
+					points(pixelate(shape, UNIT, {anchors: 'cells'}))
+				)
+			}
+		})
+
+		it('puts every vertex on an intersection of the grid', () => {
+			const circle = Path.circle([53, 47], 31)
+			// A grid away from the origin
+			const far = pixelate(
+				circle,
+				[
+					[1000, 1000],
+					[1010, 1010],
+				],
+				{
+					anchors: 'grid',
+				}
+			)
+			onGrid(far, [
+				[1000, 1000],
+				[1010, 1010],
+			])
+			// Cells wider than they are tall, each into its own axis
+			const wide = pixelate(circle, CELL, {anchors: 'grid'})
+			onGrid(wide, CELL)
+			// An origin and a size that are not whole numbers
+			const odd = pixelate(
+				circle,
+				[
+					[0.1, 0.2],
+					[0.3, 0.4],
+				],
+				{anchors: 'grid'}
+			)
+			onGrid(odd, [
+				[0.1, 0.2],
+				[0.3, 0.4],
+			])
+		})
+
+		it('keeps the area and the way around a hole of the other anchors', () => {
+			const ring = merge([
+				Path.rect([0, 0], [30, 30]),
+				Path.reverse(Path.rect([10, 10], [20, 20])),
+			])
+			const anchors = ['corners', 'cells', 'grid'] as const
+			const areas = anchors.map(a =>
+				Math.abs(Path.area(pixelate(ring, UNIT, {anchors: a})))
+			)
+			expect(areas[1]).toBeCloseTo(areas[0])
+			expect(areas[2]).toBeCloseTo(areas[0])
+
+			const turn = ({vertices}: Path['curves'][number]) =>
+				vertices.reduce((sum, {point: [x, y]}, i) => {
+					const [nx, ny] = vertices[(i + 1) % vertices.length].point
+					return sum + x * ny - nx * y
+				}, 0)
+			const [rectCurve] = Path.rect([0, 0], [1, 1]).curves
+			const [outer, hole] = pixelate(ring, UNIT, {anchors: 'grid'}).curves
+			expect(Math.sign(turn(outer))).toBe(Math.sign(turn(rectCurve)))
+			expect(Math.sign(turn(hole))).toBe(-Math.sign(turn(rectCurve)))
+		})
+
+		it('gives nothing for nothing', () => {
+			expect(
+				pixelate(Path.dot([5, 5]), UNIT, {anchors: 'grid'}).curves
+			).toEqual([])
+			// A shape wholly inside a cell, with none of the cell's centers in it
+			expect(
+				pixelate(Path.rect([1, 1], [4, 4]), UNIT, {anchors: 'grid'}).curves
+			).toEqual([])
+		})
+	})
 })
