@@ -232,12 +232,28 @@ preview frame for frame.
 ## Transitions
 
 A transition is stored on the **incoming** clip (`Clip.transitionIn`), so a cut
-owns exactly one transition and the two sides can't disagree. It lives in the
-pure resolver: `transitionOpacity()` drives both visibility and opacity — the
-incoming clip fades in over its first _D_ frames, and the outgoing clip is
-rendered _past its own end_ (a tail) fading out, so the two overlap across the
-cut. `crossfade` dissolves them; `dip` routes both through black. Preview and
-export share the resolver, so a transition renders identically in both.
+owns exactly one transition and the two sides can't disagree. The overlap only
+exists when the outgoing clip's end frame is exactly the incoming clip's start
+frame — a gap never crossfades. The single time rule lives in
+`render-engine/transitions.ts` and drives picture, captions and audio together:
+
+- **Picture.** `transitionOpacity()` wraps the shared rule: the incoming clip
+  fades in over its first _D_ frames, and the outgoing clip is rendered _past
+  its own end_ (a tail) fading out, so the two overlap across the cut.
+  `crossfade` dissolves them linearly; `dip` routes both through black, reaching
+  it at the midpoint.
+- **Captions.** Inside the same overlap window the outgoing clip's caption
+  block stays on screen alongside the incoming block (`Scene.captions` is a
+  list). Each block keeps its own word timings — per-word highlights are never
+  shifted — and a window with no blocks simply renders none.
+- **Audio.** `resolveAudioTimeline` extends the outgoing clip through its tail
+  and gives each side a gain ramp (`ResolvedAudioClip.transitionGain`) built
+  from the same factors, so the mix crossfades or passes through silence at the
+  dip midpoint instead of hard-cutting. Mute, solo, track volume, fades and
+  embedded video audio all keep their existing rules.
+
+Preview and export share the resolver and the two mix adapters read the same
+ramp data, so a transition looks and sounds identically in both.
 
 ## Other decisions, recorded so they are not silently relitigated
 

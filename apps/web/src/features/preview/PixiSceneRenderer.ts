@@ -652,9 +652,11 @@ export class PixiSceneRenderer {
    * Kept in its own always-on-top container so captions never interleave with
    * clip z-order. The active word is a separate tinted Text so only it recolours
    * as the playhead advances — the karaoke effect — without restyling the line.
+   * A transition overlap can carry two blocks at once (one per clip); they stack
+   * vertically, each keeping its own per-word highlight.
    */
   private syncCaption(scene: Scene): void {
-    if (!scene.caption) {
+    if (scene.captions.length === 0) {
       if (this.captionContainer) this.captionContainer.visible = false;
       return;
     }
@@ -669,49 +671,61 @@ export class PixiSceneRenderer {
     this.root.setChildIndex(container, this.root.children.length - 1);
     container.removeChildren().forEach((child) => child.destroy());
 
-    const { preset, words } = scene.caption;
-    const gap = preset.fontSize * 0.28;
+    const { height } = this.lastResolution;
 
-    // Build each word as its own Text so the active one can be tinted, then lay
-    // them out on a single centred line.
-    const parts = words.map((word) => {
-      const text = new Text({
-        text: preset.uppercase ? word.text.toUpperCase() : word.text,
-        style: new TextStyle({
-          fontFamily: preset.fontFamily,
-          fontSize: preset.fontSize,
-          fontWeight: String(preset.fontWeight) as TextStyle["fontWeight"],
-          fill: word.active ? preset.activeWordColor : preset.color,
-          stroke: preset.stroke.enabled
-            ? { color: preset.stroke.color, width: preset.stroke.width, join: "round" }
-            : undefined,
-          dropShadow: preset.shadow.enabled
-            ? {
-                color: preset.shadow.color,
-                blur: preset.shadow.blur,
-                distance: preset.shadow.offsetY,
-                angle: Math.PI / 2,
-                alpha: 1,
-              }
-            : undefined,
-        }),
+    // Measure every block first so the stack can be centred as a whole.
+    const laidOut = scene.captions.map((caption) => {
+      const { preset, words } = caption;
+      const gap = preset.fontSize * 0.28;
+      const parts = words.map((word) => {
+        const text = new Text({
+          text: preset.uppercase ? word.text.toUpperCase() : word.text,
+          style: new TextStyle({
+            fontFamily: preset.fontFamily,
+            fontSize: preset.fontSize,
+            fontWeight: String(preset.fontWeight) as TextStyle["fontWeight"],
+            fill: word.active ? preset.activeWordColor : preset.color,
+            stroke: preset.stroke.enabled
+              ? { color: preset.stroke.color, width: preset.stroke.width, join: "round" }
+              : undefined,
+            dropShadow: preset.shadow.enabled
+              ? {
+                  color: preset.shadow.color,
+                  blur: preset.shadow.blur,
+                  distance: preset.shadow.offsetY,
+                  angle: Math.PI / 2,
+                  alpha: 1,
+                }
+              : undefined,
+          }),
+        });
+        return text;
       });
-      return text;
+      const totalWidth =
+        parts.reduce((sum, part) => sum + part.width, 0) + gap * (parts.length - 1);
+      return { preset, parts, gap, totalWidth };
     });
 
-    const totalWidth = parts.reduce((sum, part) => sum + part.width, 0) + gap * (parts.length - 1);
-    const { width, height } = this.lastResolution;
+    const lineGap = Math.max(...laidOut.map((line) => line.preset.fontSize)) * 0.45;
+    const totalHeight =
+      laidOut.reduce((sum, line) => sum + line.preset.fontSize, 0) + lineGap * (laidOut.length - 1);
 
-    // Frame origin is the centre, so x starts at minus half the line width.
-    let x = -totalWidth / 2;
-    const y = (preset.positionY - 0.5) * height;
+    // The first block keeps its preset's positionY (its top lands exactly where
+    // the single-line renderer put it); additional blocks stack above it so the
+    // incoming caption grows toward the middle of the frame.
+    const firstY = (laidOut[0]!.preset.positionY - 0.5) * height;
+    let y = firstY - (totalHeight - laidOut[0]!.preset.fontSize) / 2;
 
-    for (const part of parts) {
-      part.position.set(x, y);
-      container.addChild(part);
-      x += part.width + gap;
+    for (const line of laidOut) {
+      let x = -line.totalWidth / 2; // frame origin is the centre
+      for (const part of line.parts) {
+        part.anchor.set(0.5, 0); // horizontally centred, top-aligned on y
+        part.position.set(x + part.width / 2, y);
+        container.addChild(part);
+        x += part.width + line.gap;
+      }
+      y += line.preset.fontSize + lineGap;
     }
-    void width; // reserved for future word-wrap across the frame width
   }
 
   get projectResolution(): { width: number; height: number } {

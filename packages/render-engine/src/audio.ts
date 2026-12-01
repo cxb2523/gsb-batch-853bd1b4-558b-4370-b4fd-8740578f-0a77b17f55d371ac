@@ -13,6 +13,12 @@
 
 import type { Animatable, Clip, Frame, ProjectDocument, Unit } from "@cutaway/types";
 import { evaluate } from "@cutaway/animation-engine";
+import {
+  collectTransitionWindows,
+  incomingTransitionFactor,
+  outgoingTransitionFactor,
+  type TransitionWindow,
+} from "./transitions";
 
 /** The audio-bearing fields shared by audio clips and video clips. */
 interface ClipAudio {
@@ -55,6 +61,19 @@ function clipAudioOf(clip: Clip): ClipAudio | null {
   return null;
 }
 
+/**
+ * One point of a transition gain ramp, in output-relative seconds.
+ *
+ * `factor` multiplies the clip's base gain (clip volume × track volume) at
+ * `time`. The mixer draws straight lines between points, which reproduces the
+ * picture transition's curve exactly — linear for `crossfade`, a through-black
+ * V for `dip`.
+ */
+export interface TransitionGainPoint {
+  timeSeconds: number;
+  factor: number;
+}
+
 /** One audio clip placed on the output timeline, ready to schedule for mixing. */
 export interface ResolvedAudioClip {
   clipId: string;
@@ -71,6 +90,12 @@ export interface ResolvedAudioClip {
   gain: number;
   fadeInSeconds: number;
   fadeOutSeconds: number;
+  /**
+   * Gain ramp across a transition overlap window, empty outside one. Only the
+   * window portion intersecting this clip's output placement is present; gain
+   * stays flat at {@link gain} everywhere else.
+   */
+  transitionGain: TransitionGainPoint[];
 }
 
 /**
@@ -93,6 +118,27 @@ export function resolveAudioTimeline(
 
   const resolved: ResolvedAudioClip[] = [];
 
+  // The same overlap windows the picture resolver uses. A clip can sit on the
+  // incoming side of one window (its own transitionIn) and the outgoing side of
+  // another (the next clip's tail), so each side is recorded separately.
+  const windows = collectTransitionWindows(project);
+  const participationsOf = new Map<
+    Clip,
+    { windowFrame: TransitionWindow; side: "incoming" | "outgoing" }[]
+  >();
+  const addParticipation = (
+    clip: Clip,
+    entry: { windowFrame: TransitionWindow; side: "incoming" | "outgoing" },
+  ): void => {
+    const existing = participationsOf.get(clip);
+    if (existing) existing.push(entry);
+    else participationsOf.set(clip, [entry]);
+  };
+  for (const windowFrame of windows) {
+    addParticipation(windowFrame.incoming, { windowFrame, side: "incoming" });
+    addParticipation(windowFrame.outgoing, { windowFrame, side: "outgoing" });
+  }
+
   for (const clip of Object.values(entities.clips)) {
     const audio = clipAudioOf(clip);
     if (!audio) continue;
@@ -114,10 +160,17 @@ export function resolveAudioTimeline(
 
     const clipStart = clip.startFrame;
     const clipEnd = clip.startFrame + clip.durationFrames;
+    const participations = participationsOf.get(clip) ?? [];
 
-    // Intersect the clip with the export range.
+    // An outgoing clip keeps sounding through its transition tail, the same
+    // frames its picture keeps fading out past its own end. A clip can have at
+    // most one outgoing participation (its own end), so the first match is it.
+    const outgoing = participations.find((entry) => entry.side === "outgoing");
+    const audibleEnd = outgoing ? clipEnd + outgoing.windowFrame.durationFrames : clipEnd;
+
+    // Intersect the clip (tail included) with the export range.
     const from = Math.max(clipStart, startFrame);
-    const to = Math.min(clipEnd, endFrame);
+    const to = Math.min(audibleEnd, endFrame);
     if (to <= from) continue;
 
     // Frames of the clip skipped because the export starts mid-clip; the source
@@ -135,10 +188,63 @@ export function resolveAudioTimeline(
       gain: evaluate(audio.volume, from) * track.volume,
       fadeInSeconds: audio.fadeInFrames / fps,
       fadeOutSeconds: audio.fadeOutFrames / fps,
+      transitionGain: transitionGainPoints(participations, from, to, startFrame, fps),
     });
   }
 
   // Deterministic order (by start, then id) so a mix is reproducible.
   resolved.sort((a, b) => a.startSeconds - b.startSeconds || a.clipId.localeCompare(b.clipId));
   return resolved;
+}
+
+/**
+ * Builds the transition gain ramps for one clip over the parts of the overlap
+ * windows that survive export clipping. Returns an empty list when the clip is
+ * not part of any transition or every window falls outside the export.
+ *
+ * The factors come straight from the shared transition curve, so audio ramps in
+ * lockstep with the picture: `crossfade` is linear, `dip` passes through silence
+ * at the midpoint (the audible analogue of the frame of black). A clip can
+ * carry a ramp at its head (incoming side) and another at its tail (outgoing
+ * side); their points are merged in output-time order.
+ */
+function transitionGainPoints(
+  participations: { windowFrame: TransitionWindow; side: "incoming" | "outgoing" }[],
+  from: Frame,
+  to: Frame,
+  exportStart: Frame,
+  fps: number,
+): TransitionGainPoint[] {
+  const points: TransitionGainPoint[] = [];
+
+  for (const { windowFrame, side } of participations) {
+    const cut = windowFrame.cutFrame;
+    const end = cut + windowFrame.durationFrames;
+    const factorAt = (frame: Frame): number =>
+      side === "incoming"
+        ? incomingTransitionFactor(windowFrame, frame)
+        : outgoingTransitionFactor(windowFrame, frame);
+
+    // Each side's ramp spans the full window; on the clip's own placement that
+    // is its head (incoming) or the tail past its end (outgoing).
+    const lo = Math.max(cut, from);
+    const hi = Math.min(end, to);
+    if (hi <= lo) continue;
+
+    // Cut, midpoint and end define the piecewise-linear curve; keep only the
+    // points inside the exported portion, adding clipped boundary points so the
+    // ramp's level at the export edge is exact rather than inferred by the mixer.
+    const anchors = [cut, cut + windowFrame.durationFrames / 2, end];
+    const frames = anchors.filter((anchor) => anchor >= lo && anchor <= hi);
+    if (!frames.includes(lo)) frames.unshift(lo);
+    if (!frames.includes(hi)) frames.push(hi);
+    frames.sort((a, b) => a - b);
+
+    for (const frame of frames) {
+      points.push({ timeSeconds: (frame - exportStart) / fps, factor: factorAt(frame) });
+    }
+  }
+
+  points.sort((a, b) => a.timeSeconds - b.timeSeconds);
+  return points;
 }

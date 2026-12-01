@@ -88,6 +88,16 @@ function scheduleClip(
     gain.gain.linearRampToValueAtTime(0, end);
   }
 
+  // Transition overlap ramps share the picture's curve. The points are output
+  // times with factors of the base level; each point replaces the level at its
+  // instant (overriding a fade event there) and ramps linearly to the next.
+  for (let i = 0; i < clip.transitionGain.length; i += 1) {
+    const point = clip.transitionGain[i]!;
+    gain.gain.setValueAtTime(level * point.factor, point.timeSeconds);
+    const next = clip.transitionGain[i + 1];
+    if (next) gain.gain.linearRampToValueAtTime(level * next.factor, next.timeSeconds);
+  }
+
   source.connect(gain).connect(ctx.destination);
 
   // start(when, offset, duration): offset/duration are in *source* seconds, so

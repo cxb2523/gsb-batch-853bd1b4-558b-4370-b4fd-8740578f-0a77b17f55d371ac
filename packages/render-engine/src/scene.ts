@@ -16,6 +16,7 @@
 
 import type {
   BlendMode,
+  CaptionBlock,
   Clip,
   ClipContent,
   Frame,
@@ -30,6 +31,13 @@ import { resolveMasks, type ResolvedMask } from "@cutaway/mask-engine";
 import { activeWordIndex, blockAtFrame, getCaptionPreset } from "@cutaway/caption-engine";
 import { isNeutralGrade, resolveGrade, type ResolvedGrade } from "@cutaway/color-engine";
 import { resolveEffects, type ResolvedEffect } from "@cutaway/effects-engine";
+import {
+  incomingTransitionFactor,
+  outgoingTransitionFactor,
+  transitionWindowAtFrame,
+  transitionWindowBetween,
+  type TransitionWindow,
+} from "./transitions";
 
 /** A transform with every animated property resolved to a concrete value. */
 export interface ResolvedTransform {
@@ -144,7 +152,7 @@ export interface ResolvedCaptionWord {
 }
 
 /**
- * The caption visible at the current frame, fully styled.
+ * A caption block visible at the current frame, fully styled.
  *
  * Derived from the transcript's word data plus the track preset, so restyling
  * or re-timing is instant and never touches the words themselves.
@@ -162,8 +170,12 @@ export interface Scene {
   nodes: SceneNode[];
   /** Audio that should be sounding at this frame. */
   audio: AudioNode[];
-  /** The caption to overlay at this frame, or null. Drawn above all nodes. */
-  caption: ResolvedCaption | null;
+  /**
+   * Every caption visible at this frame, drawn above all nodes. Normally one
+   * block; during a transition overlap window the blocks of both clips stay on
+   * screen together. Empty when no block covers the frame.
+   */
+  captions: ResolvedCaption[];
 }
 
 /** True when `frame` falls within the clip's half-open range. */
@@ -183,33 +195,34 @@ function isClipActive(clip: Clip, frame: Frame): boolean {
  * `crossfade` fades the two linearly into each other; `dip` routes both through
  * black — the outgoing to black over the first half, the incoming up over the
  * second — so nothing double-exposes.
+ *
+ * This is a thin view over the shared transition rule in `transitions.ts`;
+ * captions and audio read the same windows and curves there.
  */
 export function transitionOpacity(clip: Clip, next: Clip | undefined, frame: Frame): number | null {
   const start = clip.startFrame;
   const end = clip.startFrame + clip.durationFrames;
+  const ownTransition = clip.transitionIn;
 
-  // Normal visibility, with an incoming fade at the head.
+  // Normal visibility, with an incoming fade at the head. The fade is this
+  // clip's own transitionIn, so it applies even when no clip follows it; the
+  // curve itself still comes from the shared transition rule.
   if (frame >= start && frame < end) {
-    const transition = clip.transitionIn;
-    if (transition && transition.durationFrames > 0 && frame < start + transition.durationFrames) {
-      const t = (frame - start) / transition.durationFrames;
-      return transition.kind === "dip" ? Math.max(0, t * 2 - 1) : t;
+    if (
+      ownTransition &&
+      ownTransition.durationFrames > 0 &&
+      frame < start + ownTransition.durationFrames
+    ) {
+      return incomingTransitionFactor({ cutFrame: start, ...ownTransition }, frame);
     }
     return 1;
   }
 
-  // Outgoing tail: the next clip's transition pulls this one past its end.
-  const nextTransition = next?.transitionIn;
-  if (
-    next &&
-    nextTransition &&
-    nextTransition.durationFrames > 0 &&
-    next.startFrame === end && // only an exact cut crossfades
-    frame >= end &&
-    frame < end + nextTransition.durationFrames
-  ) {
-    const t = (frame - end) / nextTransition.durationFrames;
-    return nextTransition.kind === "dip" ? Math.max(0, 1 - t * 2) : 1 - t;
+  // Outgoing tail: the next clip's transition — only across an exact cut —
+  // pulls this one past its end while it fades out.
+  const windowFrame = transitionWindowBetween(clip, next);
+  if (windowFrame && frame >= end && frame < end + windowFrame.durationFrames) {
+    return outgoingTransitionFactor(windowFrame, frame);
   }
 
   return null;
@@ -439,7 +452,7 @@ export function resolveScene(project: ProjectDocument, frame: Frame): Scene {
     backgroundColor: settings.backgroundColor,
     nodes,
     audio,
-    caption: resolveCaption(project, frame),
+    captions: resolveCaptions(project, frame),
   };
 }
 
@@ -456,22 +469,71 @@ function resolveClipGrade(clip: Clip, frame: Frame): ResolvedGrade | null {
 }
 
 /**
- * Resolves the caption to show at `frame`, across all caption tracks.
+ * Resolves every caption block to show at `frame`, across all caption tracks.
  *
- * The first track with an active block wins — overlapping caption tracks are
- * unusual, and picking one keeps the overlay unambiguous. Word highlighting is
- * baked in here so the compositor stays a dumb renderer.
+ * Outside a transition this is the single block covering the frame, or nothing.
+ * Inside a transition overlap window the outgoing clip's last block is kept on
+ * screen alongside the incoming clip's block — the same overlap rule the picture
+ * uses — so words never vanish while both pictures are still up. Each block's
+ * per-word highlight is computed from its own word timings at this frame; blocks
+ * are never shifted in time. Tracks without a block covering the frame simply
+ * contribute nothing, so an empty window yields an empty list.
  */
-function resolveCaption(project: ProjectDocument, frame: Frame): ResolvedCaption | null {
-  for (const track of Object.values(project.entities.captionTracks)) {
-    const block = blockAtFrame(track.blocks, frame);
-    if (!block) continue;
+function resolveCaptions(project: ProjectDocument, frame: Frame): ResolvedCaption[] {
+  const overlap = transitionWindowAtFrame(project, frame);
+  const resolved: ResolvedCaption[] = [];
 
-    const active = activeWordIndex(block, frame);
-    return {
-      preset: getCaptionPreset(track.presetId),
-      words: block.words.map((word, index) => ({ text: word.text, active: index === active })),
-    };
+  for (const track of Object.values(project.entities.captionTracks)) {
+    const seen = new Set<Id>();
+
+    // The block normally covering this frame.
+    const active = blockAtFrame(track.blocks, frame);
+    if (active) seen.add(active.id);
+
+    // During an overlap, the outgoing clip's tail remains on screen, so the
+    // block that was speaking at the cut stays visible with it.
+    if (overlap && frame >= overlap.cutFrame) {
+      const outgoing = lastBlockAtCut(track.blocks, overlap);
+      if (outgoing && !seen.has(outgoing.id)) {
+        seen.add(outgoing.id);
+        // Timeline order: the outgoing block comes before the incoming one.
+        resolved.push(toResolvedCaption(track.presetId, outgoing, frame));
+      }
+    }
+
+    if (active) resolved.push(toResolvedCaption(track.presetId, active, frame));
   }
-  return null;
+
+  return resolved;
+}
+
+/**
+ * The outgoing side's caption block across an overlap window: the block on
+ * screen at the cut's last normal frame (the block spanning `cutFrame`). A
+ * block that ended before the cut has already disappeared and is not
+ * resurrected. Caption blocks are not linked to clips in the data model, so the
+ * cut frame is what ties a block to the outgoing side.
+ */
+function lastBlockAtCut(
+  blocks: readonly CaptionBlock[],
+  windowFrame: TransitionWindow,
+): CaptionBlock | null {
+  let found: CaptionBlock | null = null;
+  for (const block of blocks) {
+    if (block.startFrame < windowFrame.cutFrame && block.endFrame >= windowFrame.cutFrame) {
+      // Blocks on one track do not overlap; the latest-starting match wins
+      // defensively in case a project carries overlapping blocks.
+      if (!found || block.startFrame > found.startFrame) found = block;
+    }
+  }
+  return found;
+}
+
+/** Styles a block and marks its active word from the block's own word timings. */
+function toResolvedCaption(presetId: string, block: CaptionBlock, frame: Frame): ResolvedCaption {
+  const active = activeWordIndex(block, frame);
+  return {
+    preset: getCaptionPreset(presetId),
+    words: block.words.map((word, index) => ({ text: word.text, active: index === active })),
+  };
 }

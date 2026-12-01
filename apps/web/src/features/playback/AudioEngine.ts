@@ -169,7 +169,9 @@ export class AudioEngine {
 /**
  * Applies a clip's level and fades to its gain node, on the real (rate-scaled)
  * clock. Fades ramp from/to zero; a clip with no fade holds a flat level. This
- * mirrors the export mixer's envelope so preview and export sound the same.
+ * mirrors the export mixer's envelope so preview and export sound the same —
+ * including the transition overlap ramps, whose output times are divided by
+ * rate like everything else on the clock.
  */
 function applyGainEnvelope(
   gain: GainNode,
@@ -193,5 +195,18 @@ function applyGainEnvelope(
     const fadeStart = when + Math.max(0, realDuration - fadeOut);
     gain.gain.setValueAtTime(level, fadeStart);
     gain.gain.linearRampToValueAtTime(0, when + realDuration);
+  }
+
+  // Transition ramps ride the same curve as the picture. Each point sets the
+  // level at that instant (replacing a fade event landing on it) and ramps to
+  // the next; outside these points the envelope above is untouched.
+  for (let i = 0; i < clip.transitionGain.length; i += 1) {
+    const point = clip.transitionGain[i]!;
+    const at = when + point.timeSeconds / rate;
+    gain.gain.setValueAtTime(level * point.factor, at);
+    const next = clip.transitionGain[i + 1];
+    if (next) {
+      gain.gain.linearRampToValueAtTime(level * next.factor, when + next.timeSeconds / rate);
+    }
   }
 }

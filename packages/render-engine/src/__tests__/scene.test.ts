@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Clip, ProjectDocument, Track } from "@cutaway/types";
+import type { CaptionBlock, Clip, ProjectDocument, Track } from "@cutaway/types";
 import { staticValue } from "@cutaway/types";
 import { createClip, createProject, createTrack } from "@cutaway/utils";
 import { createEllipseMask } from "@cutaway/mask-engine";
@@ -76,29 +76,29 @@ describe("resolveScene — captions", () => {
   }
 
   it("resolves the active caption block with its preset", () => {
-    const caption = resolveScene(withCaption(), 5).caption;
-    expect(caption).not.toBeNull();
-    expect(caption!.words.map((w) => w.text)).toEqual(["hello", "world"]);
-    expect(caption!.preset.name).toBe("TikTok");
+    const captions = resolveScene(withCaption(), 5).captions;
+    expect(captions).toHaveLength(1);
+    expect(captions[0]!.words.map((w) => w.text)).toEqual(["hello", "world"]);
+    expect(captions[0]!.preset.name).toBe("TikTok");
   });
 
   it("marks the word under the playhead active", () => {
-    expect(resolveScene(withCaption(), 5).caption!.words.map((w) => w.active)).toEqual([
+    expect(resolveScene(withCaption(), 5).captions[0]!.words.map((w) => w.active)).toEqual([
       true,
       false,
     ]);
-    expect(resolveScene(withCaption(), 20).caption!.words.map((w) => w.active)).toEqual([
+    expect(resolveScene(withCaption(), 20).captions[0]!.words.map((w) => w.active)).toEqual([
       false,
       true,
     ]);
   });
 
-  it("is null when no block covers the frame", () => {
-    expect(resolveScene(withCaption(), 100).caption).toBeNull();
+  it("is empty when no block covers the frame", () => {
+    expect(resolveScene(withCaption(), 100).captions).toHaveLength(0);
   });
 
-  it("is null with no caption tracks", () => {
-    expect(resolveScene(createProject(), 0).caption).toBeNull();
+  it("is empty with no caption tracks", () => {
+    expect(resolveScene(createProject(), 0).captions).toHaveLength(0);
   });
 });
 
@@ -490,5 +490,175 @@ describe("resolveScene — transitions", () => {
     const byId = Object.fromEntries(scene.nodes.map((n) => [n.clipId, n.appearance.opacity]));
     expect(byId.out).toBeCloseTo(0.5);
     expect(byId.in).toBeCloseTo(0.5);
+  });
+});
+
+describe("resolveScene — transition captions", () => {
+  const cut = 100;
+  const transitionFrames = 20;
+
+  /**
+   * Two adjacent video clips meeting at an exact cut, plus a caption track whose
+   * blocks straddle the cut the way transcripts do: the outgoing block runs up
+   * to the cut, the incoming block starts on it.
+   */
+  function projectWithTransition(
+    transitionIn: Clip["transitionIn"] = { kind: "crossfade", durationFrames: transitionFrames },
+    gapFrames = 0,
+    captionBlocks: CaptionBlock[] = [
+      {
+        id: "out-block",
+        styleOverrideId: null,
+        startFrame: 80,
+        endFrame: cut,
+        words: [
+          { text: "see", startFrame: 80, endFrame: 90, confidence: 1 },
+          { text: "you", startFrame: 90, endFrame: cut, confidence: 1 },
+        ],
+      },
+      {
+        id: "in-block",
+        styleOverrideId: null,
+        startFrame: cut,
+        endFrame: 130,
+        words: [
+          { text: "good", startFrame: cut, endFrame: 110, confidence: 1 },
+          { text: "bye", startFrame: 110, endFrame: 130, confidence: 1 },
+        ],
+      },
+    ],
+  ): ProjectDocument {
+    const track = createTrack({ id: "vt", kind: "video", index: 0 });
+    const outgoing = createClip({
+      id: "out",
+      trackId: track.id,
+      startFrame: 0,
+      durationFrames: cut,
+      content: videoContent("mA"),
+    });
+    const incoming = {
+      ...createClip({
+        id: "in",
+        trackId: track.id,
+        startFrame: cut + gapFrames,
+        durationFrames: 100,
+        content: videoContent("mB"),
+      }),
+      transitionIn,
+    };
+    const base = projectWith([track], [outgoing, incoming]);
+    return {
+      ...base,
+      entities: {
+        ...base.entities,
+        captionTracks: {
+          ct1: {
+            id: "ct1",
+            sourceMediaId: null,
+            language: "en",
+            presetId: "core.captions.tiktok",
+            blocks: captionBlocks,
+          },
+        },
+      },
+    };
+  }
+
+  it("keeps both clips' captions visible across the overlap window", () => {
+    const project = projectWithTransition();
+
+    // At the cut both blocks are on screen together.
+    const atCut = resolveScene(project, cut).captions;
+    expect(atCut.map((c) => c.words.map((w) => w.text).join(" "))).toEqual(["see you", "good bye"]);
+
+    // Still two blocks at the middle and the penultimate frame of the window.
+    expect(resolveScene(project, 110).captions).toHaveLength(2);
+    expect(resolveScene(project, cut + transitionFrames - 1).captions).toHaveLength(2);
+  });
+
+  it("highlights each block's words from its own unshifted word timings", () => {
+    const project = projectWithTransition();
+    const mid = resolveScene(project, 105).captions;
+
+    const outgoingWords = mid[0]!.words;
+    expect(outgoingWords.map((w) => w.text)).toEqual(["see", "you"]);
+    // Frame 105 is past every word of the outgoing block, so its last word
+    // stays active (no whole-block shift; the block was not moved in time).
+    expect(outgoingWords.map((w) => w.active)).toEqual([false, true]);
+
+    const incomingWords = mid[1]!.words;
+    expect(incomingWords.map((w) => w.text)).toEqual(["good", "bye"]);
+    expect(incomingWords.map((w) => w.active)).toEqual([true, false]);
+
+    // Later in the window the incoming block's highlight advances on its own
+    // schedule while the outgoing highlight remains untouched.
+    const later = resolveScene(project, 115).captions;
+    expect(later[0]!.words.map((w) => w.active)).toEqual([false, true]);
+    expect(later[1]!.words.map((w) => w.active)).toEqual([false, true]);
+  });
+
+  it("collapses back to a single caption once the window ends", () => {
+    const project = projectWithTransition();
+    const after = resolveScene(project, cut + transitionFrames).captions;
+    expect(after).toHaveLength(1);
+    expect(after[0]!.words.map((w) => w.text)).toEqual(["good", "bye"]);
+  });
+
+  it("does not overlap captions when a gap separates the clips", () => {
+    // Incoming starts at 120, leaving a 20-frame gap after the outgoing end.
+    const project = projectWithTransition(
+      { kind: "crossfade", durationFrames: transitionFrames },
+      20,
+    );
+
+    // No frame carries two blocks; over the gap the outgoing block is simply
+    // gone rather than held past the hole.
+    for (const frame of [99, cut, 105, 110, 115, 119]) {
+      expect(resolveScene(project, frame).captions.length).toBeLessThanOrEqual(1);
+    }
+    // Once the incoming clip begins, only its block shows (with its own words).
+    expect(resolveScene(project, 125).captions).toHaveLength(1);
+    expect(resolveScene(project, 125).captions[0]!.words.map((w) => w.text)).toEqual([
+      "good",
+      "bye",
+    ]);
+  });
+
+  it("returns no captions in an overlap window that contains no blocks", () => {
+    // Blocks live entirely away from the cut, so the window has nothing to show.
+    const project = projectWithTransition(
+      { kind: "crossfade", durationFrames: transitionFrames },
+      0,
+      [
+        {
+          id: "early",
+          styleOverrideId: null,
+          startFrame: 0,
+          endFrame: 40,
+          words: [{ text: "early", startFrame: 0, endFrame: 40, confidence: 1 }],
+        },
+        {
+          id: "late",
+          styleOverrideId: null,
+          startFrame: 140,
+          endFrame: 180,
+          words: [{ text: "late", startFrame: 140, endFrame: 180, confidence: 1 }],
+        },
+      ],
+    );
+
+    for (const frame of [cut, 105, 110, cut + transitionFrames - 1]) {
+      expect(resolveScene(project, frame).captions).toHaveLength(0);
+    }
+  });
+
+  it("applies the same overlap rule to a dip-to-black transition", () => {
+    const project = projectWithTransition({ kind: "dip", durationFrames: transitionFrames });
+    const mid = resolveScene(project, 105).captions;
+    expect(mid).toHaveLength(2);
+    // At the dip midpoint both pictures are black, yet both caption blocks
+    // remain, each with its own active word.
+    expect(mid[0]!.words.map((w) => w.active)).toEqual([false, true]);
+    expect(mid[1]!.words.map((w) => w.active)).toEqual([true, false]);
   });
 });
