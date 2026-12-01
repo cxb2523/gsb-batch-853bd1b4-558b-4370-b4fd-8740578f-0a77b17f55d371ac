@@ -249,14 +249,16 @@ h1 {
 
 .buttons {
     display: flex;
+    flex-wrap: wrap;
     gap: 14px;
     justify-content: center;
     margin-top: 22px;
     width: 100%;
 }
 
-#reset, #theme-toggle {
+#reset, #theme-toggle, #undo, #replay {
     flex: 1;
+    min-width: 100px;
     max-width: 160px;
     padding: 11px 18px;
     font-size: 0.95em;
@@ -265,6 +267,47 @@ h1 {
     border-radius: 10px;
     cursor: pointer;
     transition: background-color 0.2s ease, transform 0.15s ease, box-shadow 0.2s ease;
+}
+
+#reset, #theme-toggle, #undo, #replay {
+    color: #ffffff;
+}
+
+.buttons button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+    transform: none !important;
+    box-shadow: none;
+}
+
+#undo {
+    background-color: #f59e0b;
+    box-shadow: 0 4px 12px rgba(245, 158, 11, 0.25);
+}
+
+#undo:hover:not(:disabled) {
+    background-color: #d97706;
+    transform: translateY(-1px);
+    box-shadow: 0 6px 16px rgba(245, 158, 11, 0.35);
+}
+
+#undo:active:not(:disabled) {
+    transform: translateY(0);
+}
+
+#replay {
+    background-color: #8b5cf6;
+    box-shadow: 0 4px 12px rgba(139, 92, 246, 0.25);
+}
+
+#replay:hover:not(:disabled) {
+    background-color: #7c3aed;
+    transform: translateY(-1px);
+    box-shadow: 0 6px 16px rgba(139, 92, 246, 0.35);
+}
+
+#replay:active:not(:disabled) {
+    transform: translateY(0);
 }
 
 #reset {
@@ -356,7 +399,7 @@ footer {
         align-items: center;
         gap: 8px;
     }
-    #reset, #theme-toggle {
+    #reset, #theme-toggle, #undo, #replay {
         max-width: 100%;
         width: 100%;
     }

@@ -6,9 +6,22 @@ let board = [
 let currentPlayer = "X";
 let gameActive = true;
 
+// Move history: each entry is { index, player }
+let moveHistory = [];
+// Replay state
+let isReplaying = false;
+let replayTimeouts = [];
+// Tracked timers/animations so they can be cancelled on undo/reset
+let particleTimeout = null;
+let winLineRaf = null;
+
+const REPLAY_STEP_MS = 650;
+
 const statusDisplay = document.getElementById("status");
 const cells = document.querySelectorAll(".cell");
 const resetButton = document.getElementById("reset");
+const undoButton = document.getElementById("undo");
+const replayButton = document.getElementById("replay");
 const themeToggle = document.getElementById("theme-toggle");
 const xColorPicker = document.getElementById("x-color");
 const oColorPicker = document.getElementById("o-color");
@@ -58,6 +71,8 @@ cells.forEach(cell => {
 });
 
 resetButton.addEventListener("click", resetGame);
+undoButton.addEventListener("click", undoMove);
+replayButton.addEventListener("click", replayGame);
 
 // Unlock audio on first user interaction
 document.addEventListener("click", () => {
@@ -66,7 +81,15 @@ document.addEventListener("click", () => {
     });
 }, { once: true });
 
+function updateButtons() {
+    const noHistory = moveHistory.length === 0;
+    undoButton.disabled = isReplaying || noHistory;
+    replayButton.disabled = isReplaying || noHistory;
+}
+
 function handleCellClick(e) {
+    if (isReplaying) return;
+
     const cell = e.currentTarget;
     const index = parseInt(cell.getAttribute("data-index"), 10);
     const row = Math.floor(index / 3);
@@ -78,6 +101,8 @@ function handleCellClick(e) {
     cell.textContent = currentPlayer;
     cell.classList.add(currentPlayer.toLowerCase());
     cell.setAttribute("aria-label", `Cell ${index + 1}, Player ${currentPlayer}`);
+    moveHistory.push({ index, player: currentPlayer });
+    updateButtons();
     if (moveSound) moveSound.play().catch(() => {});
 
     const winCells = checkWin();
@@ -85,8 +110,8 @@ function handleCellClick(e) {
         statusDisplay.textContent = `Player ${currentPlayer} Wins!`;
         statusDisplay.classList.add("win");
         gameActive = false;
-        drawWinLine(winCells);
-        createParticles();
+        drawWinLine(winCells, currentPlayer);
+        createParticles(currentPlayer);
         if (winSound) winSound.play().catch(() => {});
         return;
     }
@@ -102,23 +127,23 @@ function handleCellClick(e) {
     statusDisplay.textContent = `Player ${currentPlayer}'s Turn`;
 }
 
-function checkWin() {
+function checkWin(player = currentPlayer) {
     for (let i = 0; i < 3; i++) {
-        if (board[i][0] === currentPlayer && board[i][1] === currentPlayer && board[i][2] === currentPlayer) {
+        if (board[i][0] === player && board[i][1] === player && board[i][2] === player) {
             return [i * 3, i * 3 + 1, i * 3 + 2];
         }
     }
 
     for (let i = 0; i < 3; i++) {
-        if (board[0][i] === currentPlayer && board[1][i] === currentPlayer && board[2][i] === currentPlayer) {
+        if (board[0][i] === player && board[1][i] === player && board[2][i] === player) {
             return [i, i + 3, i + 6];
         }
     }
 
-    if (board[0][0] === currentPlayer && board[1][1] === currentPlayer && board[2][2] === currentPlayer) {
+    if (board[0][0] === player && board[1][1] === player && board[2][2] === player) {
         return [0, 4, 8];
     }
-    if (board[0][2] === currentPlayer && board[1][1] === currentPlayer && board[2][0] === currentPlayer) {
+    if (board[0][2] === player && board[1][1] === player && board[2][0] === player) {
         return [2, 4, 6];
     }
 
@@ -134,7 +159,24 @@ function checkDraw() {
     return true;
 }
 
-function drawWinLine(cells) {
+function clearWinLine() {
+    if (winLineRaf !== null) {
+        cancelAnimationFrame(winLineRaf);
+        winLineRaf = null;
+    }
+    winLine.style.width = "0";
+    winLine.classList.remove("x", "o");
+}
+
+function clearParticles() {
+    if (particleTimeout !== null) {
+        clearTimeout(particleTimeout);
+        particleTimeout = null;
+    }
+    document.querySelectorAll(".particles").forEach(p => p.remove());
+}
+
+function drawWinLine(cells, player = currentPlayer) {
     const first = cells[0];
     const last = cells[cells.length - 1];
     const boardEl = document.querySelector("#board");
@@ -185,21 +227,25 @@ function drawWinLine(cells) {
     winLine.style.top = `${startY}px`;
     winLine.style.transform = `rotate(${rotate}deg)`;
     winLine.classList.remove("x", "o");
-    winLine.classList.add(currentPlayer.toLowerCase());
+    winLine.classList.add(player.toLowerCase());
 
-    requestAnimationFrame(() => {
+    if (winLineRaf !== null) cancelAnimationFrame(winLineRaf);
+    winLineRaf = requestAnimationFrame(() => {
         winLine.style.width = `${width}px`;
+        winLineRaf = null;
     });
 }
 
-function createParticles() {
+function createParticles(player = currentPlayer) {
+    clearParticles();
+
     const container = document.querySelector(".container");
     const particleContainer = document.createElement("div");
     particleContainer.className = "particles";
     container.appendChild(particleContainer);
 
     const particleCount = 24;
-    const color = currentPlayer === "X" ? xColorPicker.value : oColorPicker.value;
+    const color = player === "X" ? xColorPicker.value : oColorPicker.value;
 
     for (let i = 0; i < particleCount; i++) {
         const particle = document.createElement("div");
@@ -213,12 +259,145 @@ function createParticles() {
         particleContainer.appendChild(particle);
     }
 
-    setTimeout(() => {
+    particleTimeout = setTimeout(() => {
         particleContainer.remove();
+        particleTimeout = null;
     }, 1200);
 }
 
+// Rebuild board and cell UI from moveHistory (no sounds/animations)
+function rebuildFromHistory() {
+    board = [
+        ["", "", ""],
+        ["", "", ""],
+        ["", "", ""]
+    ];
+    cells.forEach((cell, idx) => {
+        cell.textContent = "";
+        cell.classList.remove("x", "o");
+        cell.setAttribute("aria-label", `Cell ${idx + 1}, Empty`);
+    });
+    moveHistory.forEach(({ index, player }) => {
+        const row = Math.floor(index / 3);
+        const col = index % 3;
+        board[row][col] = player;
+        const cell = cells[index];
+        cell.textContent = player;
+        cell.classList.add(player.toLowerCase());
+        cell.setAttribute("aria-label", `Cell ${index + 1}, Player ${player}`);
+    });
+    currentPlayer = moveHistory.length % 2 === 0 ? "X" : "O";
+}
+
+function cancelReplay() {
+    replayTimeouts.forEach(clearTimeout);
+    replayTimeouts = [];
+    isReplaying = false;
+}
+
+function undoMove() {
+    if (isReplaying) cancelReplay();
+    if (moveHistory.length === 0) return;
+
+    moveHistory.pop();
+    rebuildFromHistory();
+
+    // The state before the last move is never terminal, so play can continue
+    gameActive = true;
+    statusDisplay.classList.remove("win");
+    clearWinLine();
+    clearParticles();
+    statusDisplay.textContent = `Player ${currentPlayer}'s Turn`;
+    updateButtons();
+}
+
+function replayGame() {
+    if (isReplaying || moveHistory.length === 0) return;
+
+    isReplaying = true;
+    replayTimeouts = [];
+    updateButtons();
+
+    // Reset to an empty board, keeping the history intact
+    board = [
+        ["", "", ""],
+        ["", "", ""],
+        ["", "", ""]
+    ];
+    cells.forEach((cell, idx) => {
+        cell.textContent = "";
+        cell.classList.remove("x", "o");
+        cell.setAttribute("aria-label", `Cell ${idx + 1}, Empty`);
+    });
+    currentPlayer = "X";
+    gameActive = false;
+    statusDisplay.classList.remove("win");
+    clearWinLine();
+    clearParticles();
+    statusDisplay.textContent = "Replaying...";
+
+    const history = moveHistory.slice();
+    history.forEach((move, i) => {
+        const timeoutId = setTimeout(() => {
+            if (!isReplaying) return;
+            applyReplayStep(move, i, history.length);
+        }, REPLAY_STEP_MS * (i + 1));
+        replayTimeouts.push(timeoutId);
+    });
+}
+
+function applyReplayStep(move, stepIndex, total) {
+    const { index, player } = move;
+    const row = Math.floor(index / 3);
+    const col = index % 3;
+
+    board[row][col] = player;
+    const cell = cells[index];
+    cell.textContent = player;
+    cell.classList.add(player.toLowerCase());
+    cell.setAttribute("aria-label", `Cell ${index + 1}, Player ${player}`);
+    if (moveSound) {
+        moveSound.currentTime = 0;
+        moveSound.play().catch(() => {});
+    }
+
+    const winCells = checkWin(player);
+    if (winCells) {
+        statusDisplay.textContent = `Player ${player} Wins!`;
+        statusDisplay.classList.add("win");
+        drawWinLine(winCells, player);
+        createParticles(player);
+        if (winSound) winSound.play().catch(() => {});
+        finishReplay(false);
+        return;
+    }
+
+    if (stepIndex === total - 1 && checkDraw()) {
+        statusDisplay.textContent = "It's a Draw!";
+        if (drawSound) drawSound.play().catch(() => {});
+        finishReplay(false);
+        return;
+    }
+
+    const nextPlayer = player === "X" ? "O" : "X";
+    statusDisplay.textContent = `Player ${nextPlayer}'s Turn`;
+
+    if (stepIndex === total - 1) {
+        finishReplay(true);
+    }
+}
+
+function finishReplay(active) {
+    isReplaying = false;
+    replayTimeouts = [];
+    gameActive = active;
+    currentPlayer = moveHistory.length % 2 === 0 ? "X" : "O";
+    updateButtons();
+}
+
 function resetGame() {
+    cancelReplay();
+    moveHistory = [];
     board = [
         ["", "", ""],
         ["", "", ""],
@@ -233,9 +412,10 @@ function resetGame() {
         cell.classList.remove("x", "o");
         cell.setAttribute("aria-label", `Cell ${idx + 1}, Empty`);
     });
-    winLine.style.width = "0";
-    winLine.classList.remove("x", "o");
-    const existingParticles = document.querySelector(".particles");
-    if (existingParticles) existingParticles.remove();
+    clearWinLine();
+    clearParticles();
+    updateButtons();
     if (startSound) startSound.play().catch(() => {});
 }
+
+updateButtons();
