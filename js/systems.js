@@ -13,6 +13,15 @@
 const D2R = Math.PI / 180;
 const clamp = (x, a, b) => (x < a ? a : x > b ? b : x);
 const wrap = (a) => a - 2 * Math.PI * Math.round(a / (2 * Math.PI));
+// ISA constants for reading altitude off a pressure, the same ones js/fdm.js uses
+const ISA_T0 = 288.15, ISA_L = 0.0065;
+const altFromPressure = (p, kollsman) => (ISA_T0 / ISA_L) * (1 - Math.pow(p / kollsman, 0.190263));
+// How long the air in a pitot or static line takes to equalise once its block clears,
+// and how long that easing lasts before the line follows the air at once, seconds.
+const LINE_TAU = 0.9, LINE_RECOVER = 6;
+// With the port open and clear, the line follows the air almost at once (this only
+// removes the small worst-case lag during a hard manoeuvre).
+const LINE_TAU_OPEN = 0.05;
 
 // What can break, and how often in real life (mean hours between failures).
 // The random-failure rate multiplies these; at 1 they are realistic, which
@@ -37,19 +46,28 @@ export class Systems {
     const fm = this.fm;
     this.sw = { master: true, alternator: true, avionics: true, pitotHeat: false, carbHeat: false, magnetos: 3, tank: 'both', lights: true };
     this.failed = {};
-    this.ice = 0; this.pitotIce = 0; this.carbIce = 0;
+    this.ice = 0; this.pitotIce = 0; this.carbIce = 0; this.propIce = 0;
     this.soc = 1; this.volts = 28; this.amps = 0; this.powered = true;
     this.suction = fm.rpm > 500 ? 5 : 0; this.gyro = fm.rpm > 500 ? 1 : 0;
     this.attErr = [0, 0]; this.toppleDir = [Math.random() < 0.5 ? -1 : 1, Math.random() < 0.5 ? -1 : 1];
     this.hdgErr = 0;
     this.compass = fm.out.heading || 0; this.compassRate = 0;
     this.tanks = null; this.lastFuel = fm.fuel;
+    // The pitot and static lines are two sealed volumes of air. Their pressures are
+    // held while a port is blocked and tracked open otherwise; these start null so
+    // the first update, with the ports open, fills them from the real air.
     this.trapPitot = null; this.trapStatic = null;
+    this.linePitot = null; this.lineStatic = null;
+    this.pitotOpen = null; this.staticOpen = null;
+    this.pitotWasBlocked = false; this.staticWasBlocked = false;
+    this.blkPprev = false; this.blkSprev = false; this.pitotRecover = 0; this.staticRecover = 0;
+    this.errPitot = 0; this.errStatic = 0;
+    this.vsISmooth = 0; this.vsWasBlocked = false; this.vsRecover = 0;
     this.oilLeft = 1; this.seized = false; this.badMag = Math.random() < 0.5 ? 1 : 2;
     this.variation = 0;
     this.events = [];
     this.ind = { ias: 0, altInd: 0, vsInd: 0, pitch: 0, roll: 0, heading: 0, compass: 0, turnRate: 0, slip: 0, suction: 0, volts: 28, amps: 0, oilP: 0, fuelL: 0, fuelR: 0, tcFlag: false, lowVolts: false, lowVac: false };
-    Object.assign(fm.fx, { ice: 0, power: 1, cut: false, rough: 0, starter: true, flapPower: true, flapFrozen: false, trimOffset: 0 });
+    Object.assign(fm.fx, { ice: 0, propIce: 0, power: 1, cut: false, rough: 0, starter: true, flapPower: true, flapFrozen: false, trimOffset: 0 });
   }
 
   fail(name) { if (FAILURES[name] && !this.failed[name]) { this.failed[name] = true; this.events.push(name); } }
@@ -85,15 +103,21 @@ export class Systems {
     if (wet > 0.05 && band > 0) this.ice = Math.min(1, this.ice + wet * band * speed * dt / 420);          // severe in about seven minutes
     else this.ice = Math.max(0, this.ice - dt * (wx.oat > 1 ? 0.004 * (wx.oat + 2) : 0.0004));             // melts in warm air, sublimates slowly in cold
     fx.ice = this.ice;
+    // the propeller collects ice fastest of all: it is out front, thin, and turning through everything.
+    // In the same supercooled air it sheds and re-forms unevenly, and that imbalance is what shakes the engine.
+    if (wet > 0.05 && band > 0 && fm.rpm > 400) this.propIce = Math.min(1, this.propIce + wet * band * speed * dt / 260);
+    else this.propIce = Math.max(0, this.propIce - dt * (wx.oat > 1 ? 0.006 * (wx.oat + 2) : 0.0006));
+    fx.propIce = this.propIce;
 
     // ---- pitot: ices faster than the wing unless heated
     if (wet > 0.05 && band > 0 && !(sw.pitotHeat && this.powered)) this.pitotIce = Math.min(1.2, this.pitotIce + wet * band * dt / 60);
     else this.pitotIce = Math.max(0, this.pitotIce - dt * (sw.pitotHeat && this.powered ? 0.05 : wx.oat > 1 ? 0.02 : 0));
     const pitotBlocked = F.pitot || this.pitotIce >= 1;
-    if (pitotBlocked && !this.trapPitot) this.trapPitot = o.staticP + o.dynP;       // ram inlet and drain both sealed: the pressure is trapped
+    if (pitotBlocked && !this.pitotWasBlocked) this.trapPitot = o.staticP + o.dynP;   // ram inlet and drain both sealed: the pressure is trapped
     if (!pitotBlocked) this.trapPitot = null;
     if (F.static && !this.trapStatic) this.trapStatic = { p: o.staticP, alt: o.altInd };
     if (!F.static) this.trapStatic = null;
+    this.pitotWasBlocked = pitotBlocked; this.staticWasBlocked = !!F.static;
 
     // ---- carburettor ice (carburetted engines only): worst in mild, humid air at low power
     let power = 1, rough = 0;
@@ -116,7 +140,10 @@ export class Systems {
     if (this.oilLeft <= 0 && o.firing && !this.seized) { this.seizeT = (this.seizeT || 0) + dt * (0.3 + fm.ctl.throttle); if (this.seizeT > 150) { this.seized = true; this.events.push('seized'); } }
     if (F.engine || this.seized || fed <= 0) cut = true;
     if (F.partial) { power *= 0.55; rough = Math.max(rough, 0.3); }
-    if (this.ice > 0.3) rough = Math.max(rough, 0.1 * this.ice);                   // ice on the blades sheds unevenly
+    // ice on the blades sheds unevenly: the propeller is out of balance and the engine runs rough.
+    // (The airframe ice in fx.ice also costs a little prop efficiency in the flight model.)
+    if (this.propIce > 0.15) rough = Math.max(rough, 0.16 * this.propIce);
+    else if (this.ice > 0.3) rough = Math.max(rough, 0.1 * this.ice);
     fx.cut = cut; fx.power = power; fx.rough = rough;
 
     // ---- electrics: alternator, battery, loads
@@ -184,13 +211,63 @@ export class Systems {
       this.compass = wrap(this.compass + this.compassRate * h);
     }
 
-    // ---- what the panel shows
-    const ind = this.ind;
-    const staticP = this.trapStatic ? this.trapStatic.p : o.staticP;
-    const total = this.trapPitot !== null ? this.trapPitot : o.staticP + o.dynP;
-    ind.ias = Math.sqrt(2 * Math.max(0, total - staticP) / 1.225);
-    ind.altInd = this.trapStatic ? this.trapStatic.alt : o.altInd;
-    ind.vsInd = this.trapStatic ? 0 : o.vsInd;
+    // ---- what the panel shows: the airspeed indicator's two ports are the static
+    // port and the pitot (static + impact). A blocked port freezes the pressure in
+    // its line, so the ASI reads the difference of the two pressures it is handed:
+    //
+    //  * pitot blocked: the ram pressure is frozen against a falling static, so the
+    //    needle climbs as you climb — the instrument behaves like an altimeter.
+    //  * static blocked: the altitude source is gone (altimeter holds, VSI reads
+    //    zero), but the ASI's own reference stays the true static, so it still
+    //    follows the real dynamic pressure. (A teaching simplification of the real
+    //    instrument, chosen so a static fault does not blind the pilot to airspeed.)
+    //
+    // With everything open the panel reads the air directly, through a short line
+    // lag (a fraction of a second). A blocked port freezes its line's pressure;
+    // when it clears, the residual pressure error captured at that instant decays
+    // to zero over a few seconds, so the needle walks home instead of jumping and
+    // no frozen pressure is left behind. Because the correction is an error added
+    // to the true air, the needle still tracks a manoeuvre during the recovery.
+    const ind = this.ind, kollsman = fm.kollsman;
+    const blkP = this.pitotWasBlocked && this.trapPitot !== null;
+    const blkS = this.staticWasBlocked && this.trapStatic !== null;
+    const trueRam = o.staticP + o.dynP, trueStatic = o.staticP;
+    if (this.linePitot === null || this.lineStatic === null) {
+      this.linePitot = trueRam; this.lineStatic = trueStatic;
+      this.pitotOpen = trueRam; this.staticOpen = trueStatic;
+    }
+    // the instant a port clears, freeze the error its trapped pressure left in the line
+    if (this.blkPprev && !blkP) { this.errPitot = this.linePitot - trueRam; this.pitotRecover = LINE_RECOVER; }
+    if (this.blkSprev && !blkS) { this.errStatic = this.lineStatic - trueStatic; this.staticRecover = LINE_RECOVER; }
+    this.blkPprev = blkP; this.blkSprev = blkS;
+    this.pitotRecover = Math.max(0, this.pitotRecover - dt); this.staticRecover = Math.max(0, this.staticRecover - dt);
+    // the open line always tracks the true air (even while blocked) so that, the
+    // moment a block clears, the needle starts from the trapped value and decays
+    const kOpen = 1 - Math.exp(-dt / LINE_TAU_OPEN);
+    this.pitotOpen += (trueRam - this.pitotOpen) * kOpen;
+    this.staticOpen += (trueStatic - this.staticOpen) * kOpen;
+    if (blkP) this.linePitot = this.trapPitot;
+    else {
+      if (this.pitotRecover > 0) this.errPitot *= Math.exp(-dt / LINE_TAU); else this.errPitot = 0;
+      this.linePitot = this.pitotOpen + this.errPitot;
+    }
+    if (blkS) this.lineStatic = this.trapStatic.p;
+    else {
+      if (this.staticRecover > 0) this.errStatic *= Math.exp(-dt / LINE_TAU); else this.errStatic = 0;
+      this.lineStatic = this.staticOpen + this.errStatic;
+    }
+    // the ASI's reference is the true static when the static port is the thing that failed
+    const asiStatic = blkS ? trueStatic : this.lineStatic;
+    ind.ias = Math.sqrt(2 * Math.max(0, this.linePitot - asiStatic) / 1.225);
+    ind.altInd = blkS ? this.trapStatic.alt : altFromPressure(this.lineStatic, kollsman);
+    // the VSI reads the rate of its static source: it holds zero while that port is
+    // blocked, and eases back to the true climb over a couple of seconds after it clears
+    if (!blkS && this.vsWasBlocked) this.vsRecover = 2;
+    this.vsWasBlocked = blkS;
+    this.vsRecover = Math.max(0, (this.vsRecover || 0) - dt);
+    if (blkS) { this.vsISmooth += (0 - this.vsISmooth) * Math.min(1, dt / 0.8); ind.vsInd = this.vsISmooth; }
+    else if (this.vsRecover > 0) { this.vsISmooth += (o.vsInd - this.vsISmooth) * Math.min(1, dt / 0.8); ind.vsInd = this.vsISmooth; }
+    else { this.vsISmooth = o.vsInd; ind.vsInd = o.vsInd; }
     ind.pitch = o.pitch + this.attErr[0]; ind.roll = o.roll + this.attErr[1];
     ind.heading = ((mh + this.hdgErr) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI);
     ind.compass = (this.compass % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI);

@@ -248,7 +248,7 @@ export class FlightModel {
     // ice: 0 clean .. 1 severe. power: fraction of engine output available. cut: no combustion.
     // Rigging: the bent rudder tab and aileron rig a factory sets so the aircraft flies hands-off in cruise.
     this.rig = { roll: 0, yaw: 0 };
-    this.fx = { ice: 0, power: 1, cut: false, rough: 0, starter: true, flapPower: true, flapFrozen: false, trimOffset: 0 };
+    this.fx = { ice: 0, propIce: 0, power: 1, cut: false, rough: 0, starter: true, flapPower: true, flapFrozen: false, trimOffset: 0 };
     this.els = buildTail(def);
     this.body = def.body.stations.map(([x, len, depth, width]) => ({ x, side: len * depth, plan: len * width }));
     this.contacts = def.gear.contacts;
@@ -368,8 +368,11 @@ export class FlightModel {
         const phi = Math.atan2(Ua, Ut);
         const mach = Math.min(0.92, Math.sqrt(W2) / sound);
         section(beta - phi + 3 * D2R, 5.7 * Math.min(1.7, 1 / Math.sqrt(1 - mach * mach)), 1.38, 0.9, 0.30);
-        const cl = _sec.cl * (1 - 0.12 * ice);          // iced blades: less lift, more drag, and it shakes
-        const cd = PROP.cd0 + 0.012 * ice + 0.012 * cl * cl + (1 - _sec.f) * 2.0 * sq(Math.sin(beta - phi + 3 * D2R)) + (mach > PROP.machDD ? 2.5 * sq(mach - PROP.machDD) : 0);
+        // iced blades: less lift, more drag, and it shakes. propIce is ice on the
+        // propeller itself (js/systems.js), heavier than the airframe ice in fx.ice.
+        const pi = fx.propIce || 0;
+        const cl = _sec.cl * (1 - 0.12 * ice - 0.05 * pi);
+        const cd = PROP.cd0 + 0.012 * ice + 0.008 * pi + 0.012 * cl * cl + (1 - _sec.f) * 2.0 * sq(Math.sin(beta - phi + 3 * D2R)) + (mach > PROP.machDD ? 2.5 * sq(mach - PROP.machDD) : 0);
         const qc = 0.5 * rho * W2 * st.chord * st.dr * (PROP.blades / 4);
         const cp = Math.cos(phi), sp = Math.sin(phi);
         const dT = qc * (cl * cp - cd * sp), dFt = qc * (cl * sp + cd * cp);

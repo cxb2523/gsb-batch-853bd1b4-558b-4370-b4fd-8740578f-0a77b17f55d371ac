@@ -93,8 +93,16 @@ the truth, not the truth.
 
 - Airframe ice builds when the aircraft is inside visible cloud (the same
   cloud field that is drawn) below freezing: less maximum lift, more drag,
-  more weight, a rougher propeller. The pitot ices faster unless heated, and
-  a blocked airspeed indicator then behaves like an altimeter.
+  more weight. The propeller collects its own, heavier ice, and an unbalanced
+  prop makes the engine run rough.
+- The pitot and static ports are two sealed volumes of air. Block the pitot
+  (unheated, it ices over) and the ram pressure is trapped against a falling
+  static, so the airspeed indicator climbs and falls with altitude like an
+  altimeter. Block the static and the altimeter holds the altitude it froze
+  at and the vertical speed reads zero, while the airspeed indicator still
+  follows the real dynamic pressure. Clear a block — pitot heat, or the
+  failure fixed — and the trapped pressure leaks back to the true air over a
+  few seconds: the needle walks home, never jumps, and nothing stays frozen.
 - Attitude and heading gyros are spun by an engine-driven vacuum pump. Lose
   it and the attitude indicator leans over slowly with no flag. The heading
   gyro drifts (bearing friction, and the Earth turning under it) and has to
@@ -106,7 +114,10 @@ the truth, not the truth.
   carburettor ice on carburetted engines; oil loss ending in a seized engine.
 - Ten failures, injected from the Faults list or at random.
 
-`node test/systems.mjs` checks these against what pilots are taught to expect.
+`node test/systems.mjs` checks these against what pilots are taught to expect,
+including the normal icing path, blocked-and-cleared pitot and static ports,
+and that a restart or airport switch resets the ice, the traps and every
+instrument back to the truth.
 
 **Terrain** (`js/terrain.js`). A quadtree of web-mercator tiles around the
 aircraft: real elevation (Terrarium tiles, SRTM-class) under satellite
