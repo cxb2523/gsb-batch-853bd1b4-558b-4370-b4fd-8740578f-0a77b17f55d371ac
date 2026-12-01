@@ -103,7 +103,7 @@ function sameEntity(a: SelectedEntity, b: SelectedEntity): boolean {
 
 export class IsometricEngine {
   private readonly container: HTMLElement;
-  private readonly topology: TopologySchema;
+  private topology: TopologySchema;
   private readonly telemetry: TelemetryReadView;
   private readonly callbacks: EngineCallbacks;
 
@@ -424,30 +424,8 @@ export class IsometricEngine {
       group.labelElement.style.display = visible ? '' : 'none';
 
       if (visible) {
-        const pad = 1.45;
-        let minX = Number.POSITIVE_INFINITY;
-        let maxX = Number.NEGATIVE_INFINITY;
-        let minZ = Number.POSITIVE_INFINITY;
-        let maxZ = Number.NEGATIVE_INFINITY;
-        for (const child of visibleChildren) {
-          const layout = this.layouts.get(child.id);
-          const hw = (layout?.width ?? 1) / 2 + pad;
-          const hd = (layout?.depth ?? 1) / 2 + pad;
-          minX = Math.min(minX, child.position[0] - hw);
-          maxX = Math.max(maxX, child.position[0] + hw);
-          minZ = Math.min(minZ, child.position[1] - hd);
-          maxZ = Math.max(maxZ, child.position[1] + hd);
-        }
-
-        const [origX, origZ, origW, origD] = group.bounds;
-        const clampedMinX = Math.max(origX, minX);
-        const clampedMinZ = Math.max(origZ, minZ);
-        const clampedMaxX = Math.min(origX + origW, maxX);
-        const clampedMaxZ = Math.min(origZ + origD, maxZ);
-        const fitW = Math.max(Math.min(origW, 2.8), clampedMaxX - clampedMinX);
-        const fitD = Math.max(Math.min(origD, 2.8), clampedMaxZ - clampedMinZ);
-
-        this.applyVisualGroupBounds(group, [clampedMinX, clampedMinZ, fitW, fitD]);
+        const fitBounds = this.computeFilteredGroupBounds(group, visibleChildren);
+        this.applyVisualGroupBounds(group, fitBounds);
       }
     }
 
@@ -461,6 +439,97 @@ export class IsometricEngine {
     }
 
     this.fitToView();
+  }
+
+  /**
+   * Shrink-to-fit bounds around a group's currently visible child nodes,
+   * clamped so a filtered plate never escapes the group's stored bounds.
+   */
+  private computeFilteredGroupBounds(
+    group: GroupVisual,
+    visibleChildren: TopologyNode[],
+  ): [number, number, number, number] {
+    const pad = 1.45;
+    let minX = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    let minZ = Number.POSITIVE_INFINITY;
+    let maxZ = Number.NEGATIVE_INFINITY;
+    for (const child of visibleChildren) {
+      const layout = this.layouts.get(child.id);
+      const hw = (layout?.width ?? 1) / 2 + pad;
+      const hd = (layout?.depth ?? 1) / 2 + pad;
+      minX = Math.min(minX, child.position[0] - hw);
+      maxX = Math.max(maxX, child.position[0] + hw);
+      minZ = Math.min(minZ, child.position[1] - hd);
+      maxZ = Math.max(maxZ, child.position[1] + hd);
+    }
+
+    const [origX, origZ, origW, origD] = group.bounds;
+    const clampedMinX = Math.max(origX, minX);
+    const clampedMinZ = Math.max(origZ, minZ);
+    const clampedMaxX = Math.min(origX + origW, maxX);
+    const clampedMaxZ = Math.min(origZ + origD, maxZ);
+    const fitW = Math.max(Math.min(origW, 2.8), clampedMaxX - clampedMinX);
+    const fitD = Math.max(Math.min(origD, 2.8), clampedMaxZ - clampedMinZ);
+
+    return [clampedMinX, clampedMinZ, fitW, fitD];
+  }
+
+  /**
+   * Re-synchronizes every 3D surface with an authoritative topology snapshot.
+   * Used by save-failure rollback so the scene cannot diverge from cmsState:
+   * node meshes and their layout entries, group plates/borders/labels, edge
+   * routes, the selection reticle and any active filter fit are all restored.
+   */
+  syncLayout(nextTopology: TopologySchema): void {
+    if (this.disposed) return;
+
+    this.topology = nextTopology;
+
+    for (const node of nextTopology.nodes) {
+      const visual = this.nodeById.get(node.id);
+      if (visual === undefined) continue;
+
+      const [x, z] = node.position;
+      visual.group.position.set(x, ISO_LAYOUT.platformHeight, z);
+
+      const layout = this.layouts.get(node.id);
+      if (layout !== undefined) {
+        layout.x = x;
+        layout.z = z;
+      }
+      this.nodeTopologyById.set(node.id, node);
+    }
+
+    for (const topologyGroup of nextTopology.groups) {
+      const visual = this.groupById.get(topologyGroup.id);
+      if (visual === undefined) continue;
+
+      this.topologyGroupById.set(topologyGroup.id, topologyGroup);
+      this.applyGroupBounds(visual, [...topologyGroup.bounds]);
+    }
+
+    this.edges.rebuildRoutes(this.layouts);
+
+    // Restore filtered shrink-to-fit plates instead of leaving them at the
+    // full rolled-back bounds while a filter is active.
+    if (this.visibleNodeIds !== null) {
+      for (const visual of this.groupVisuals) {
+        const visibleChildren = nextTopology.nodes.filter(
+          (node) => node.groupId === visual.id && this.visibleNodeIds?.has(node.id),
+        );
+        if (visibleChildren.length > 0) {
+          this.applyVisualGroupBounds(
+            visual,
+            this.computeFilteredGroupBounds(visual, visibleChildren),
+          );
+        }
+      }
+    }
+
+    if (this.selected?.kind === 'node') {
+      this.updateReticleTarget();
+    }
   }
 
   /** Toggles Traffic / Database / Storage edge layers in the 3D scene. */

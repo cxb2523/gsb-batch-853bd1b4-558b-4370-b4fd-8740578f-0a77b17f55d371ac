@@ -18,6 +18,7 @@ import type {
 } from '../core/telemetry/types';
 import type { CmsState, LayoutPositionsPatch, TopologyFilterState } from '../core/cms/types';
 import { classifyEdgeLayer, IsometricEngine, type EdgeLayer } from '../core/engine';
+import { LayoutSaveQueue } from '../core/layout/LayoutSaveQueue';
 import {
   getThemePreference,
   resolveTheme,
@@ -95,6 +96,7 @@ const datasetMode = ref<'demo' | 'instance'>('instance');
 // Non-reactive handles: never wrap the engine or aggregator in Vue reactivity.
 let engine: IsometricEngine | null = null;
 let aggregator: TelemetryAggregator | null = null;
+let saveQueue: LayoutSaveQueue | null = null;
 let activeAdapters: TelemetryAdapter[] = [];
 let unsubSnapshot: (() => void) | null = null;
 let unsubscribeTheme: (() => void) | null = null;
@@ -262,6 +264,9 @@ function handleModeChange(mode: TelemetryMode): void {
   // The public demo dataset has no real instance behind it, so LIVE stays locked.
   if (mode === 'live' && datasetMode.value === 'demo') return;
 
+  // Orphan every response sent under the previous mode: late saves must not
+  // write state nor change the save indicator after a mode switch.
+  saveQueue?.invalidate();
   telemetryMode.value = mode;
   applyTelemetryMode(mode);
 }
@@ -346,29 +351,22 @@ function applyLayoutPatchLocally(state: CmsState, patch: LayoutPositionsPatch): 
   };
 }
 
-async function handleLayoutChange(patch: LayoutPositionsPatch): Promise<void> {
-  cmsState.value = applyLayoutPatchLocally(cmsState.value, patch);
-  setSaveStatus('saving');
+async function persistLayoutPatch(patch: LayoutPositionsPatch): Promise<CmsState> {
+  const response = await fetch('/api/cms/positions', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
 
-  try {
-    const response = await fetch('/api/cms/positions', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch),
-    });
-
-    if (!response.ok) {
-      throw new Error(`Layout save failed: ${response.status}`);
-    }
-
-    const saved = normalizeCmsState(await response.json());
-    if (disposed) return;
-
-    cmsState.value = saved;
-    setSaveStatus('saved');
-  } catch {
-    if (!disposed) setSaveStatus('error');
+  if (!response.ok) {
+    throw new Error(`Layout save failed: ${response.status}`);
   }
+
+  return normalizeCmsState(await response.json());
+}
+
+function handleLayoutChange(patch: LayoutPositionsPatch): void {
+  saveQueue?.enqueue(patch);
 }
 
 async function loadCmsState(): Promise<CmsState> {
@@ -467,13 +465,30 @@ onMounted(async () => {
       onSelect: handleSelect,
       onHover: handleHover,
       onLayoutChange: (patch) => {
-        void handleLayoutChange(patch);
+        handleLayoutChange(patch);
       },
     });
     engine.applyFilter(visibleNodeIds.value);
     engine.setVisibleEdgeLayers(new Set(edgeLayers.value));
     engine.setDragEnabled(dragMode.value);
     engine.setTheme(resolveTheme(themePreference.value));
+
+    saveQueue = new LayoutSaveQueue({
+      sendPatch: persistLayoutPatch,
+      applyPatch: applyLayoutPatchLocally,
+      getState: () => cmsState.value,
+      setState: (next) => {
+        cmsState.value = next;
+      },
+      // A failed save must move the 3D meshes, edge routes, reticle and group
+      // plates back together with the Vue state — never just the Vue data.
+      syncEngine: (next) => {
+        engine?.syncLayout(next.topology);
+      },
+      onStatusChange: (status) => {
+        if (!disposed) setSaveStatus(status);
+      },
+    });
 
     if (linkedNodeId !== null && linkedNodeExists) {
       const entity: SelectedEntity = { kind: 'node', id: linkedNodeId };
@@ -486,6 +501,11 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   disposed = true;
   window.removeEventListener('keydown', handleKeydown);
+
+  // Bump the save epoch and drop pending work first: any response still in
+  // flight after unmount must be discarded without touching state or the HUD.
+  saveQueue?.dispose();
+  saveQueue = null;
 
   unsubscribeTheme?.();
   unsubscribeTheme = null;
