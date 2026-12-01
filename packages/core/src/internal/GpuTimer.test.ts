@@ -215,6 +215,30 @@ describe('GpuTimer', () => {
         expect([...timer.timings.keys()]).toEqual(['blit']);
     });
 
+    it('discardFrame() drops a half-done split frame and keeps the last completed one', async () => {
+        const { device } = mockDevice();
+        const timer = new GpuTimer(device);
+        await timer.ready;
+
+        submit(timer, 0, ['reconstruct', 'accumulate']);
+        await timer.drain();
+        expect([...timer.timings.keys()].sort()).toEqual(['accumulate', 'reconstruct']);
+        timer.takeSamples();
+
+        // The early stage of frame 1 landed; frame 1 is then abandoned.
+        submit(timer, 1, ['reconstruct'], false);
+        timer.discardFrame();
+        await timer.drain();
+        // The half frame's sample is dropped, not merged over frame 0.
+        expect([...timer.timings.keys()].sort()).toEqual(['accumulate', 'reconstruct']);
+        expect(timer.takeSamples()).toEqual([]);
+
+        // The next complete frame publishes normally.
+        submit(timer, 1, ['rcas']);
+        await timer.drain();
+        expect([...timer.timings.keys()]).toEqual(['rcas']);
+    });
+
     it('stays a silent no-op without timestamp-query', async () => {
         const { device, raw } = mockDevice({ timestampQuery: false });
         const timer = new GpuTimer(device);

@@ -419,6 +419,15 @@ export class UpscalerCore<THandle = GPUTexture> {
     // A split frame is in flight: dispatchGuides() ran, dispatchUpscale()
     // hasn't. Guards against double-encoding the guides stage.
     private _guidesPending = false;
+    // Why a split frame was abandoned, when it was: the next dispatchUpscale()
+    // reports it instead of "call dispatchGuides() first" so the caller knows
+    // the half frame was dropped rather than silently mis-staged.
+    private _guidesAbandoned: string | null = null;
+    // `_pendingReset` as it stood before the in-flight split's guides stage
+    // staged its constants (which may have turned a request reset on). Restored
+    // on abandon so a discarded frame's reset neither fires on a later frame nor
+    // drops a reset that was already pending before it.
+    private _splitResetPending: boolean | null = null;
 
     constructor(options: UpscalerCoreOptions<THandle>);
     constructor(options: UpscalerCoreInternalOptions<THandle>) {
@@ -682,9 +691,17 @@ export class UpscalerCore<THandle = GPUTexture> {
     /**
      * (Re)configures resolutions and the active pipeline. Allocates the
      * working texture set — call on startup, resize, or mode change.
+     *
+     * A split frame in flight (see {@link dispatchGuides}) is discarded first:
+     * its guides stage wrote into the working set this call reallocates, so it
+     * can never be finished. The next frame starts from a fresh history.
      * @param config - Display size, quality mode/ratio, and pipeline path
      */
     configure(config: UpscalerConfig): void {
+        // Reconfiguring drops any split frame in flight first: its guides stage
+        // wrote into the working set that is about to be reallocated, and its
+        // late stage must never run against the new one.
+        this._abandonSplitFrame('configure()');
         this._ensureResources();
 
         // A new pass graph: samples still in flight from the old one must not
@@ -848,6 +865,8 @@ export class UpscalerCore<THandle = GPUTexture> {
      * True while a split frame is in flight — {@link dispatchGuides} has run
      * this frame and {@link dispatchUpscale} hasn't yet. Lets a driver decide
      * between finishing the split frame and the monolithic {@link dispatch}.
+     * Goes false if the split is discarded (see {@link configure},
+     * {@link resetHistory}, {@link dispose}).
      */
     get guidesPending(): boolean {
         return this._guidesPending;
@@ -888,12 +907,54 @@ export class UpscalerCore<THandle = GPUTexture> {
         }
     }
 
-    /** Drops all temporal history on the next dispatch (camera cut etc.). */
+    /**
+     * Drops all temporal history on the next dispatch (camera cut etc.).
+     * Also discards a split frame in flight (its guides stage's intermediates
+     * are dropped); the next frame starts from the reset.
+     */
     resetHistory(): void {
+        // A reset landing inside a split frame discards that frame (its guides
+        // stage wrote intermediates nobody will finish), then restarts history.
+        this._abandonSplitFrame('resetHistory()');
         this._pendingReset = true;
         this._jitter.reset();
         // The reset defines the sequence position; nothing left to roll back.
         this._frameUndispatched = false;
+    }
+
+    // Drops an in-flight split frame and clears the frame-scoped state its
+    // abandoned guides stage set. Its working-set writes (dilated depth/motion,
+    // disocclusion, the previous-depth scatter) stay on the GPU, but nothing
+    // defers to them: the next frame scatters/depth-clips into its own halves
+    // and the history ping-pong never flipped, so the next frame reads the last
+    // *completed* frame's history — never this half frame's intermediates. A
+    // no-op when no split frame is in flight, so every lifecycle entry point is
+    // safe to call. (The guides stage writes under the current ping-pong index
+    // and advances no index, so there is no pointer to restore.)
+    private _abandonSplitFrame(cause: string): void {
+        if (!this._guidesPending) return;
+        this._guidesPending = false;
+        this._guidesAbandoned =
+            `@pmndrs/upscaler: the split frame started by dispatchGuides() was discarded by ${cause}; ` +
+            'start a new frame instead of finishing it with dispatchUpscale().';
+        // The frame never ended, so its frame-scoped state must not leak into
+        // the next one: its GPU reset signal (a stale late stage would bind it),
+        // its one-shot shaping prime, its request-driven pending reset, and its
+        // half-frame timing sample.
+        this._frameResetSignal = null;
+        this._shadingPrime = false;
+        if (this._splitResetPending !== null) {
+            this._pendingReset = this._splitResetPending;
+            this._splitResetPending = null;
+        }
+        // The guides stage consumed this frame's jitter phase and rendered its
+        // G-buffer at it, but nothing reached history (only the late stage
+        // writes history). Mark the frame un-dispatched so the next
+        // beginFrame() reuses that phase, exactly as for a held frame: then
+        // jitterPrevious still names the phase the last finished frame's
+        // history was rendered at, and reprojection stays aligned.
+        this._frameUndispatched = true;
+        this._timer?.discardFrame();
     }
 
     //* Frame Lifecycle
@@ -957,16 +1018,16 @@ export class UpscalerCore<THandle = GPUTexture> {
     }
 
     private _stageFrame(inputs: DispatchInputs, camera: FrameCamera): void {
-        this._startDispatch();
-        if (this._path === 'guides') {
-            throw new Error(
-                "@pmndrs/upscaler: the 'guides' path has no upscale — drive it with dispatchGuides().",
-            );
-        }
         if (this._guidesPending) {
             throw new Error(
                 '@pmndrs/upscaler: a split frame is in flight — finish it with dispatchUpscale() ' +
                     'instead of dispatch().',
+            );
+        }
+        this._startDispatch();
+        if (this._path === 'guides') {
+            throw new Error(
+                "@pmndrs/upscaler: the 'guides' path has no upscale — drive it with dispatchGuides().",
             );
         }
         if (!this._output || !this._outputGPU) {
@@ -974,7 +1035,8 @@ export class UpscalerCore<THandle = GPUTexture> {
         }
         this._frameUndispatched = false;
 
-        // Only the temporal path encodes the guides stage.
+        // Only the temporal path encodes the guides stage; its constants are
+        // staged here, which is also where a requested reset is consumed.
         if (this._path === 'temporal') this._writeConstants(this._constantsEarly, inputs, camera);
         this._writeConstants(this._constantsLate, inputs, camera);
     }
@@ -1001,6 +1063,8 @@ export class UpscalerCore<THandle = GPUTexture> {
     }
 
     private _endFrame(): void {
+        this._guidesAbandoned = null;
+        this._splitResetPending = null;
         this._frameIndex++;
         this._pendingReset = false;
         this._frameResetSignal = null;
@@ -1050,6 +1114,13 @@ export class UpscalerCore<THandle = GPUTexture> {
     }
 
     private _stageGuides(inputs: GuideDispatchInputs, camera: FrameCamera): void {
+        // Checked before _startDispatch so a repeat doesn't re-freeze the
+        // optional-pass state of the frame already in flight.
+        if (this._guidesPending) {
+            throw new Error(
+                '@pmndrs/upscaler: dispatchGuides() already ran this frame — finish with dispatchUpscale().',
+            );
+        }
         this._startDispatch();
         if (this._path !== 'temporal' && this._path !== 'guides') {
             throw new Error(
@@ -1059,11 +1130,11 @@ export class UpscalerCore<THandle = GPUTexture> {
         if (!this._dilatedMotion) {
             throw new Error('@pmndrs/upscaler: configure() must run before dispatchGuides().');
         }
-        if (this._guidesPending) {
-            throw new Error(
-                '@pmndrs/upscaler: dispatchGuides() already ran this frame — finish with dispatchUpscale().',
-            );
-        }
+        // Snapshot the request-driven reset so an abandon can undo the
+        // `_pendingReset = true` _writeConstants is about to set for a split
+        // whose `reset: true` never reaches its late stage — while still
+        // honoring a reset that was already pending before the split began.
+        this._splitResetPending = this._pendingReset;
         this._frameUndispatched = false;
         this._writeConstants(this._constantsEarly, inputs, camera);
     }
@@ -1071,6 +1142,8 @@ export class UpscalerCore<THandle = GPUTexture> {
     private _endGuides(): void {
         if (this._path === 'guides') {
             // The frame ends here — there is no late stage.
+            this._guidesAbandoned = null;
+            this._splitResetPending = null;
             this._frameIndex++;
             this._pendingReset = false;
             this._frameResetSignal = null;
@@ -1084,7 +1157,9 @@ export class UpscalerCore<THandle = GPUTexture> {
      * Finishes a split frame: encodes and submits everything after the
      * geometry stage (reactive, exposure, shading change, accumulate, and
      * the RCAS/output pass). Requires {@link dispatchGuides} earlier in the
-     * same frame; equivalent to {@link dispatch} apart from the split.
+     * same frame; equivalent to {@link dispatch} apart from the split. Throws
+     * if that split was discarded in the meantime (`configure()`,
+     * `resetHistory()` or `dispose()` ran between the stages).
      * @param inputs - Scene color (+ optional reactive/exposure inputs)
      * @param camera - The camera facts passed to {@link dispatchGuides}
      */
@@ -1122,6 +1197,7 @@ export class UpscalerCore<THandle = GPUTexture> {
             );
         }
         if (!this._guidesPending) {
+            if (this._guidesAbandoned) throw new Error(this._guidesAbandoned);
             throw new Error(
                 '@pmndrs/upscaler: call dispatchGuides() first (or use the all-in-one dispatch()).',
             );
@@ -1138,6 +1214,8 @@ export class UpscalerCore<THandle = GPUTexture> {
 
     private _endUpscale(): void {
         this._guidesPending = false;
+        this._guidesAbandoned = null;
+        this._splitResetPending = null;
         this._frameIndex++;
         this._pendingReset = false;
         this._frameResetSignal = null;
@@ -1147,6 +1225,15 @@ export class UpscalerCore<THandle = GPUTexture> {
 
     /** Releases every GPU resource the core allocated (never the device). */
     dispose(): void {
+        // Idempotent: nothing below is re-run once the fields are cleared, so
+        // a second dispose() (a double unmount, a failed init then teardown)
+        // is a no-op rather than a double destroy. Before configure() the core
+        // has allocated nothing, so the guard skips no owned resource.
+        if (!this._initialized) return;
+        // A split frame in flight is dropped rather than left half-finished:
+        // nothing after dispose() can finish it, and its frame-scoped state
+        // must not outlive the resources.
+        this._abandonSplitFrame('dispose()');
         this._generation++;
         this._passes.clear();
         this._requests.clear();
@@ -1164,6 +1251,12 @@ export class UpscalerCore<THandle = GPUTexture> {
         this._everyTexelActive = false;
         this._timer?.dispose();
         this._timer = null;
+        // Owned raw allocations not routed through the allocator (zero dummies,
+        // the reproject uniform).
+        this._reactiveDummy = null;
+        this._reprojectBuffer = null;
+        this._guidesAbandoned = null;
+        this._splitResetPending = null;
         this._initialized = false;
     }
 

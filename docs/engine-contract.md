@@ -261,6 +261,15 @@ whatever samples the output.
   color. Effects that want the guides run in between. With the `encode` forms,
   both stages can go into one encoder and one submit: each stage reads its own
   constants buffer, so the late stage's write cannot reach the guides passes.
+- **Abandoned split frame.** If `configure()`, `resetHistory()` or `dispose()` runs
+  between the two stages, the half frame is discarded whole: its guides stage wrote
+  only working textures, so no history/depth ping-pong index flipped and the next frame
+  reads the last *completed* frame's history — never the half frame's intermediates.
+  The discarded frame's GPU reset signal and one-shot shaping prime are cleared with
+  it, and the next `beginFrame()` reuses the jitter phase it rendered at (as for a held
+  frame) so reprojection stays aligned. A `dispatchUpscale()` after an abandon throws
+  saying the frame was discarded rather than resuming it, and the next `dispatch()` /
+  `dispatchGuides()` starts clean. `dispose()` is idempotent.
 - **Engines with an open render pass.** The core encodes compute passes, so an
   engine that keeps a render pass open across its frame (Babylon, for one) must
   close it before handing over its encoder, or dispatch on its own encoder after

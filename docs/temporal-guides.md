@@ -164,6 +164,12 @@ upscaler.dispatchUpscale({ color: beautyColor, deltaTime }, camera); // + reacti
   `dispatchUpscale()` without a preceding `dispatchGuides()` throws too.
 - Frame-end bookkeeping (ping-pong flips, the history reset) happens once per frame: in
   `dispatch()`, in `dispatchUpscale()`, or, on the `guides` path, in `dispatchGuides()`.
+- An unfinished split is discarded whole if `configure()`, `resetHistory()` or
+  `dispose()` runs first: no ping-pong index flips, so the next frame reprojects against
+  the last finished frame's history, never the half frame's intermediates, and its
+  jitter phase is reused as for a held frame. A `dispatchUpscale()` after that reports
+  the frame was discarded. The early products it wrote stay in the working textures but
+  are re-derived next frame.
 - `upscaler.gpuTimings` reports both submits together: the early stage's timings are held
   until `dispatchUpscale()`'s submit reads back, so the map never shows half a frame.
 

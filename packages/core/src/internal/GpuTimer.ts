@@ -210,6 +210,25 @@ export class GpuTimer {
     }
 
     /**
+     * Drops in-flight timings of a frame that will never complete — a split
+     * frame whose late stage was abandoned (`configure()`, `resetHistory()` or
+     * `dispose()` between the two dispatches). Its pending readbacks are
+     * invalidated so they never merge into {@link timings}; the last completed
+     * frame's result is kept, unlike {@link reset}.
+     */
+    discardFrame(): void {
+        // A stale split's readback must not publish: the epoch bump makes
+        // `readback` drop the sample when it resolves.
+        this._epoch++;
+        this._active = null;
+        this._building = null;
+        for (const slot of this._slots) {
+            if (slot.state === 'encoding') slot.state = 'idle';
+            slot.labels = [];
+        }
+    }
+
+    /**
      * Kicks off asynchronous readback into the fresh-sample queue.
      * @param completesFrame - `false` for the early submit of a split frame:
      * its timings are held until the frame's last submit reads back, so
