@@ -1,5 +1,5 @@
 import { analyzeTrack } from "./analyzer.js";
-import { AutoDjPlayer } from "./player.js?v=20260605-1";
+import { AutoDjPlayer } from "./player.js?v=20261201-1";
 import {
   saveTrackRecord,
   deleteTrackRecord,
@@ -1733,3 +1733,7 @@ initMidi({
 
 render();
 restoreLibrary();
+
+// Expose the player for console verification and automation (tests, debugging).
+// Read-only helpers live on the instance (see player.debugSnapshot()).
+window.__autoDj = player;

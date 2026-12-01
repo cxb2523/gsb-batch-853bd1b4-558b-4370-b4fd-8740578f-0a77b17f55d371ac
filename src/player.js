@@ -32,11 +32,20 @@ export class AutoDjPlayer {
     this.currentTrack = null;
     this.isTransitioning = false;
     this.monitorTimer = null;
+    // Single owner of an in-flight crossfade. `transition` holds the token that
+    // identifies it plus where it came from, so every deferred callback (timer,
+    // MIDI fader, skip) can be validated against the transition it belongs to.
+    this.transition = null;
+    this.transitionSeq = 0;
     this.transitionTimer = null;
     this.manualTransition = false;
     this.manualLoading = false;
     this.manualNext = null;
     this.manualOrigin = 0;
+    this.manualBlendBase = 0;
+    this.manualStartGain = 1;
+    this.manualCurve = "power";
+    this.manualContinued = false;
     this.faderRaw = null;
     this.nudgeTimer = null;
     this.onLog = onLog;
@@ -78,34 +87,37 @@ export class AutoDjPlayer {
 
   stop() {
     this.stopMonitor();
-    if (this.transitionTimer) {
-      window.clearTimeout(this.transitionTimer);
-      this.transitionTimer = null;
-    }
     window.clearTimeout(this.nudgeTimer);
-    this.manualTransition = false;
-    this.manualLoading = false;
-    this.manualNext = null;
+    this.nudgeTimer = null;
     this.faderRaw = null;
+    // Same teardown path as any aborted mix, then silence everything.
+    this.cancelTransition();
+    const now = this.context?.currentTime ?? 0;
     for (const deck of this.decks) {
       this.clearGlide(deck);
       deck.audio.pause();
       deck.audio.currentTime = 0;
       deck.audio.playbackRate = 1;
       deck.rate = 1;
-      deck.gain.gain.cancelScheduledValues(this.context?.currentTime ?? 0);
+      deck.gain.gain.cancelScheduledValues(now);
       deck.gain.gain.value = 0;
-      this.resetEq(deck, this.context?.currentTime ?? 0);
+      this.resetEq(deck, now);
     }
     this.currentTrack = null;
-    this.isTransitioning = false;
+    this.noNextNoticeTrackId = null;
     this.onNowPlaying?.(null);
     this.log("Stop");
   }
 
   async skip() {
-    if (!this.currentTrack || this.isTransitioning) return;
-    await this.transitionNow();
+    if (!this.currentTrack) return;
+    // Skip during a mix: cancel the running crossfade (outgoing deck restored to
+    // unity, incoming deck silenced) and start a fresh transition into the next
+    // track. If the aborted mix had not committed yet the incoming track is
+    // still queued and is reused; once committed it has left the queue, so this
+    // advances to a genuinely new next track.
+    if (this.transition) this.cancelTransition();
+    await this.transitionNow("skip");
   }
 
   setCrossfade(seconds) {
@@ -232,6 +244,9 @@ export class AutoDjPlayer {
       void this.transitionNow();
       return;
     }
+    // Nothing to mix into: clear the deck state through the normal teardown so a
+    // stale rate/gain/EQ never survives the track.
+    this.settleDeck(deck);
     this.currentTrack = null;
     this.noNextNoticeTrackId = null;
     this.onNowPlaying?.(null);
@@ -241,8 +256,13 @@ export class AutoDjPlayer {
   handleDeckError(deck) {
     const code = deck.audio.error?.code;
     this.log(`Errore deck ${deck.name}${code ? ` (media code ${code})` : ""}.`);
+    // An error on either deck of a running mix aborts it through the shared
+    // teardown so the other deck does not stay half-faded or low-cut.
+    if (this.transition && (deck === this.decks[this.transition.fromIndex] || deck === this.decks[this.transition.toIndex])) {
+      this.cancelTransition();
+    }
     if (deck === this.decks[this.activeDeckIndex]) {
-      this.isTransitioning = false;
+      this.settleDeck(deck);
       this.handleDeckEnded(deck);
     }
   }
@@ -375,6 +395,96 @@ export class AutoDjPlayer {
     }, 100);
   }
 
+  // === Transition lifecycle ===
+  //
+  // Exactly one crossfade may own the decks at a time. Each one gets a fresh
+  // token; every deferred path (the auto-finish timer, the MIDI fader, a skip)
+  // checks that token before touching audio. `cancelTransition` is the single
+  // teardown: it invalidates the token, clears timers/glides, cancels scheduled
+  // gain/EQ automation, restores sane EQ/rate values and silences the incoming
+  // deck so an abandoned mix cannot leave two audible decks.
+
+  beginTransition(source) {
+    this.transitionSeq += 1;
+    const now = this.context?.currentTime ?? 0;
+    this.transition = {
+      token: this.transitionSeq,
+      source, // "auto" | "manual" | "skip"
+      fromIndex: this.activeDeckIndex,
+      toIndex: this.activeDeckIndex === 0 ? 1 : 0,
+      startTime: now,
+      duration: 0,
+      startGain: 1,
+      curve: this.crossfadeCurve,
+      armed: false // true once the fade timer/curves are scheduled
+    };
+    this.isTransitioning = true;
+    this.manualTransition = source === "manual";
+    this.manualContinued = false;
+    return this.transition;
+  }
+
+  isCurrentTransition(transition) {
+    return !!transition && this.transition === transition;
+  }
+
+  // Invalidate whatever transition is in flight and put the decks back into a
+  // clean state. Idempotent; safe to call when nothing is running.
+  cancelTransition() {
+    const transition = this.transition;
+    this.transition = null;
+    this.isTransitioning = false;
+    this.manualTransition = false;
+    this.manualLoading = false;
+    this.manualNext = null;
+    this.manualBlendBase = 0;
+    this.manualContinued = false;
+    if (this.transitionTimer) {
+      window.clearTimeout(this.transitionTimer);
+      this.transitionTimer = null;
+    }
+
+    const now = this.context?.currentTime ?? 0;
+    // If a transition was running, the incoming deck must not stay audible and
+    // the outgoing deck must not keep a half-applied fade/EQ/rate.
+    if (transition) {
+      const fromDeck = this.decks[transition.fromIndex];
+      const toDeck = this.decks[transition.toIndex];
+      this.clearGlide(fromDeck);
+      this.clearGlide(toDeck);
+      this.settleDeck(toDeck);
+      // The outgoing deck keeps playing, so restore it to unity gain, native
+      // tempo and flat EQ rather than leaving it mid-fade and pitch-bent.
+      this.restoreDeckGain(fromDeck, now);
+      fromDeck.audio.playbackRate = 1;
+      fromDeck.rate = 1;
+      this.resetEq(fromDeck, now);
+    }
+    return transition;
+  }
+
+  // Put a deck into a silent, native-tempo state without touching its src.
+  settleDeck(deck) {
+    if (!deck) return;
+    const now = this.context?.currentTime ?? 0;
+    this.clearGlide(deck);
+    deck.audio.pause();
+    deck.audio.playbackRate = 1;
+    deck.rate = 1;
+    deck.gain.gain.cancelScheduledValues(now);
+    deck.gain.gain.value = 0;
+    this.resetEq(deck, now);
+  }
+
+  // After an aborted mix the outgoing deck may be part-way through a fade. Drop
+  // the scheduled curve and leave it at a sane audible level (unity) so the
+  // still-playing track does not go silent.
+  restoreDeckGain(deck, now) {
+    if (!deck) return;
+    deck.gain.gain.cancelScheduledValues(now);
+    deck.gain.gain.value = 1;
+  }
+
   // Crossfade length, clamped so it fits inside both the outgoing vocal-free outro
   // and (when known) the incoming vocal-free intro. In auto mode the base length
   // adapts to the track; otherwise it is the user's fixed setting.
@@ -493,9 +603,12 @@ export class AutoDjPlayer {
     return this.phraseAlignedStart(this.currentTrack, nextTrack, nextTrack.analysis?.cueIn ?? 0);
   }
 
-  async transitionNow() {
+  async transitionNow(source = "auto") {
     const nextTrack = this.getNextTrack?.(this.currentTrack, { peek: true });
     if (!nextTrack) {
+      // No next track: nothing to mix, but never leave a half-finished
+      // transition (stale timer, glide, scheduled EQ) running.
+      this.cancelTransition();
       if (this.noNextNoticeTrackId !== this.currentTrack?.id) {
         this.noNextNoticeTrackId = this.currentTrack?.id ?? null;
         this.log("Nessun prossimo brano disponibile, continuo fino al cue out.");
@@ -503,16 +616,20 @@ export class AutoDjPlayer {
       return;
     }
 
+    // Auto and skip both begin with a clean slate: any earlier mix is replaced,
+    // never overlaid. Manual takeovers go through takeOverTransitionForManual,
+    // which does its own hand-off before reaching this point.
+    this.cancelTransition();
     this.noNextNoticeTrackId = null;
-    this.isTransitioning = true;
+    const transition = this.beginTransition(source);
+    transition.nextTrack = nextTrack;
     this.manualNext = nextTrack; // remembered so a manual takeover can finalize
 
-    const fromIndex = this.activeDeckIndex;
-    const toIndex = fromIndex === 0 ? 1 : 0;
+    const fromIndex = transition.fromIndex;
+    const toIndex = transition.toIndex;
     const fromDeck = this.decks[fromIndex];
     const toDeck = this.decks[toIndex];
     const duration = this.transitionLength(this.currentTrack, nextTrack);
-    const now = this.context.currentTime;
 
     // Symmetric beatmatch: incoming starts at its meeting rate; outgoing bends
     // toward the same meeting tempo across its outro (the crossfade window).
@@ -520,24 +637,27 @@ export class AutoDjPlayer {
     this.clearGlide(toDeck);
     const { fromRate, toRate } = this.matchRatesSymmetric(this.currentTrack, nextTrack);
     const startAt = this.entryFor(nextTrack);
+    transition.duration = duration;
+    transition.fromRate = fromRate;
 
     try {
       await this.playOnDeck(toIndex, nextTrack, startAt, 0, toRate);
+      // A skip/takeover may have replaced this transition while play() resolved.
+      if (!this.isCurrentTransition(transition)) return;
       this.getNextTrack?.(this.currentTrack, { commitId: nextTrack.id });
     } catch (error) {
-      this.clearGlide(fromDeck);
-      this.clearGlide(toDeck);
-      toDeck.audio.pause();
-      toDeck.audio.src = "";
-      toDeck.rate = 1;
-      this.resetEq(toDeck, now);
-      toDeck.gain.gain.cancelScheduledValues(now);
-      toDeck.gain.gain.value = 0;
-      this.isTransitioning = false;
-      this.manualNext = null;
-      this.log(`Mix annullato: ${nextTrack.name} non parte (${error?.message ?? error})`);
+      if (this.isCurrentTransition(transition)) {
+        this.cancelTransition();
+        toDeck.audio.src = "";
+        this.log(`Mix annullato: ${nextTrack.name} non parte (${error?.message ?? error})`);
+      }
       return;
     }
+
+    // Schedule from "now" — after play() resolves — so media-start latency does
+    // not put the whole fade curve in the past.
+    const now = this.context.currentTime;
+    transition.startTime = now;
 
     if (Math.abs(fromRate - fromDeck.rate) > 0.0005) {
       this.glideRate(fromDeck, fromRate, duration);
@@ -551,6 +671,8 @@ export class AutoDjPlayer {
     const fadeOut = new Float32Array(CURVE_POINTS);
     const fadeIn = new Float32Array(CURVE_POINTS);
     const startGain = fromDeck.gain.gain.value;
+    transition.curve = curve;
+    transition.startGain = startGain;
     for (let i = 0; i < CURVE_POINTS; i += 1) {
       const x = i / (CURVE_POINTS - 1);
       const [outGain, inGain] = crossfadeGains(x, curve);
@@ -600,37 +722,80 @@ export class AutoDjPlayer {
 
     this.transitionTimer = window.setTimeout(() => {
       this.transitionTimer = null;
-      this.finalizeTransition(fromIndex, toIndex, nextTrack);
+      this.finalizeTransition(transition, nextTrack);
     }, duration * 1000);
+    transition.armed = true;
   }
 
   // Swap decks once a transition (auto or manual) reaches the incoming track.
-  finalizeTransition(fromIndex, toIndex, nextTrack) {
+  // Only the transition that still owns the decks may finalize; a timer or fader
+  // that lost the race is dropped. This is the single place that hand-off ends:
+  // the outgoing deck is silenced/reset and the incoming deck sits at gain 1,
+  // native tempo, flat EQ.
+  finalizeTransition(transition, nextTrack = null) {
+    if (!this.isCurrentTransition(transition)) return false;
+    const next = nextTrack ?? transition.nextTrack;
+    if (!next) return false;
+
+    const fromIndex = transition.fromIndex;
+    const toIndex = transition.toIndex;
     const fromDeck = this.decks[fromIndex];
     const toDeck = this.decks[toIndex];
+    const now = this.context.currentTime;
+
+    // Single ownership is released before we touch state, so a late duplicate
+    // callback sees a null token and returns immediately.
+    this.transition = null;
+    this.isTransitioning = false;
+    this.manualTransition = false;
+    this.manualLoading = false;
+    this.manualNext = null;
+    this.manualBlendBase = 0;
+    this.manualContinued = false;
+    if (this.transitionTimer) {
+      window.clearTimeout(this.transitionTimer);
+      this.transitionTimer = null;
+    }
+
     this.clearGlide(fromDeck);
     fromDeck.audio.pause();
     fromDeck.audio.currentTime = 0;
     fromDeck.audio.playbackRate = 1;
     fromDeck.rate = 1;
-    this.resetEq(fromDeck, this.context.currentTime);
-    toDeck.gain.gain.cancelScheduledValues(this.context.currentTime);
+    fromDeck.gain.gain.cancelScheduledValues(now);
+    fromDeck.gain.gain.value = 0;
+    this.resetEq(fromDeck, now);
+
+    // Incoming deck: kill any remaining curve, restore flat EQ, unity gain.
+    this.clearGlide(toDeck);
+    toDeck.gain.gain.cancelScheduledValues(now);
     toDeck.gain.gain.value = 1;
+    this.resetEq(toDeck, now);
+
     this.activeDeckIndex = toIndex;
-    this.currentTrack = nextTrack;
-    this.isTransitioning = false;
-    this.manualTransition = false;
-    this.manualLoading = false;
-    this.onNowPlaying?.(nextTrack);
+    this.currentTrack = next;
+    this.noNextNoticeTrackId = null;
+    this.onNowPlaying?.(next);
     // Body of the track plays native: ease the new deck from its meeting rate
     // back to 1.0 over the resync window.
     if (Math.abs(toDeck.rate - 1) > 0.0005) this.glideRate(toDeck, 1, RESYNC_SECONDS);
+    else {
+      toDeck.audio.playbackRate = 1;
+      toDeck.rate = 1;
+    }
+    this.log(`In onda: ${next.name}`);
+    return true;
   }
 
   // === Live manual control from a hardware controller (overrides auto on touch) ===
 
   // Crossfader: ride the blend by hand. The fader auto-orients — push it from
   // wherever it rests toward the far end to bring in the next track.
+  //
+  //   • nothing running      -> start a fresh manual transition from this move
+  //   • auto transition live -> take it over, continuing from the gain it has
+  //                             already reached instead of restarting at 0
+  //   • manual transition    -> update the blend as the fader travels
   setManualCrossfade(raw) {
     if (!this.context || !this.currentTrack || this.manualLoading) return;
     const pos = clamp(raw, 0, 1);
@@ -644,75 +809,145 @@ export class AutoDjPlayer {
     this.faderRaw = pos;
     if (Math.abs(moved) < 0.004) return;
 
-    const fromIndex = this.activeDeckIndex;
-    const toIndex = fromIndex === 0 ? 1 : 0;
-
-    // Take over an automatic transition that is already running.
-    if (this.isTransitioning && !this.manualTransition) {
-      if (this.transitionTimer) {
-        window.clearTimeout(this.transitionTimer);
-        this.transitionTimer = null;
-      }
-      this.clearGlide(this.decks[fromIndex]);
-      this.manualTransition = true;
-      this.manualOrigin = pos - moved;
-    }
-
-    // Or start a fresh manual transition into the next track.
-    if (!this.isTransitioning && !this.manualTransition) {
+    // No transition: a manual fade may begin whenever a next track exists.
+    if (!this.transition) {
       const nextTrack = this.getNextTrack?.(this.currentTrack, { peek: true });
       if (!nextTrack) return;
+      const fromDeck = this.decks[this.activeDeckIndex];
+      this.manualStartGain = fromDeck.gain.gain.value || 1;
+      this.manualCurve = this.crossfadeCurve;
       this.manualOrigin = pos - moved;
-      void this.beginManualTransition(nextTrack, toIndex);
+      this.manualBlendBase = 0;
+      this.manualContinued = false;
+      void this.beginManualTransition(nextTrack);
       return;
     }
 
-    if (!this.manualTransition) return;
+    // A running non-manual transition (auto or skip) is taken over here, but only
+    // once it has armed (its fade curves are scheduled). Before that point the
+    // incoming deck is still loading and there is nothing meaningful to take
+    // over; the next fader move after arming will pick it up.
+    if (this.transition.source !== "manual") {
+      if (!this.transition.armed) return;
+      this.takeOverTransitionForManual(pos, moved);
+    }
+    if (!this.isCurrentTransition(this.transition) || this.transition?.source !== "manual") return;
 
-    // Blend = how far the fader has travelled from where the mix started.
-    const span = Math.max(0.05, this.manualOrigin, 1 - this.manualOrigin);
-    const blend = clamp(Math.abs(pos - this.manualOrigin) / span, 0, 1);
-
-    const fromDeck = this.decks[fromIndex];
-    const toDeck = this.decks[toIndex];
+    const transition = this.transition;
+    const fromDeck = this.decks[transition.fromIndex];
+    const toDeck = this.decks[transition.toIndex];
     const now = this.context.currentTime;
+
+    const blend = this.manualBlendForPosition(pos);
+    const [outGain, inGain] = crossfadeGains(blend, this.manualCurve);
     fromDeck.gain.gain.cancelScheduledValues(now);
     toDeck.gain.gain.cancelScheduledValues(now);
-    const [outGain, inGain] = crossfadeGains(blend, this.crossfadeCurve);
-    fromDeck.gain.gain.value = outGain;
+    fromDeck.gain.gain.value = outGain * this.manualStartGain;
     toDeck.gain.gain.value = inGain;
 
     if (blend >= 0.98) {
-      this.finalizeTransition(fromIndex, toIndex, this.manualNext);
-      this.manualNext = null;
+      this.finalizeTransition(transition, transition.nextTrack);
     }
   }
 
-  async beginManualTransition(nextTrack, toIndex) {
-    this.manualLoading = true;
-    this.isTransitioning = true;
+  // Blend value (0..1) for a fader position.
+  //   • Fresh manual start: auto-oriented — pushing away from where the fader
+  //     rested ramps the blend toward the far end (unchanged legacy behaviour).
+  //   • Continued auto transition: anchored at the blend the automatic fade had
+  //     already reached, so the hand-off does not reset the incoming gain to 0.
+  manualBlendForPosition(pos) {
+    if (this.manualContinued) {
+      const delta = pos - this.manualOrigin;
+      if (delta >= 0) {
+        const span = Math.max(0.001, 1 - this.manualOrigin);
+        const t = clamp(delta / span, 0, 1);
+        return clamp(this.manualBlendBase + (1 - this.manualBlendBase) * t, 0, 1);
+      }
+      const backSpan = Math.max(0.001, this.manualOrigin);
+      const t = clamp(-delta / backSpan, 0, 1);
+      return clamp(this.manualBlendBase * (1 - t), 0, 1);
+    }
+    const span = Math.max(0.05, this.manualOrigin, 1 - this.manualOrigin);
+    return clamp(Math.abs(pos - this.manualOrigin) / span, 0, 1);
+  }
+
+  // Convert a running automatic crossfade into a manual one without an audible
+  // jump: freeze its current gains, drop its timer/automation, then hand the
+  // same decks to a fresh manual-state transition whose blend starts where the
+  // automatic fade was. The auto token is invalidated so its timer can never
+  // finalize later.
+  takeOverTransitionForManual(pos, moved) {
+    const auto = this.transition;
+    if (!auto || auto.source === "manual") return null;
+
+    const fromDeck = this.decks[auto.fromIndex];
+    const toDeck = this.decks[auto.toIndex];
+    const now = this.context.currentTime;
+    const curve = auto.curve ?? this.crossfadeCurve;
+    const startGain = auto.startGain ?? 1;
+
+    // Reconstruct the audible blend from elapsed time rather than reading
+    // AudioParam.value, whose behaviour mid value-curve varies by browser. The
+    // auto curves are linear in time, so blend == elapsed / duration.
+    const elapsed = Math.max(0, now - (auto.startTime ?? now));
+    const duration = auto.duration || 0;
+    const blend = duration > 0 ? clamp(elapsed / duration, 0, 1) : 0;
+    const [outGain, inGain] = crossfadeGains(blend, curve);
+
+    if (this.transitionTimer) {
+      window.clearTimeout(this.transitionTimer);
+      this.transitionTimer = null;
+    }
+    this.transition = null; // invalidate the auto token
+    this.clearGlide(fromDeck);
+    this.clearGlide(toDeck);
+    fromDeck.gain.gain.cancelScheduledValues(now);
+    toDeck.gain.gain.cancelScheduledValues(now);
+    fromDeck.gain.gain.value = outGain * startGain;
+    toDeck.gain.gain.value = inGain;
+    // Abandon the automatic EQ swap: both decks return to flat before the hand
+    // ride, so no low-cut can stick to the incoming track.
+    this.resetEq(fromDeck, now);
+    this.resetEq(toDeck, now);
+
+    const manual = this.beginTransition("manual");
+    manual.nextTrack = auto.nextTrack;
+    this.manualNext = auto.nextTrack;
+    // Anchor the manual ride at the position the fader rested before this move,
+    // so the takeover gesture itself counts (as in a fresh manual start) while
+    // the blend still begins from the automatic fade's current value.
+    this.manualOrigin = clamp(pos - moved, 0, 1);
+    this.manualBlendBase = blend;
+    this.manualStartGain = startGain;
+    this.manualCurve = curve;
+    this.manualContinued = true;
+    this.log(`Mix manuale in presa: ${this.currentTrack?.name ?? "?"} -> ${auto.nextTrack?.name ?? "?"}`);
+    return manual;
+  }
+
+  async beginManualTransition(nextTrack) {
+    const transition = this.beginTransition("manual");
+    transition.nextTrack = nextTrack;
     this.manualNext = nextTrack;
+    this.manualLoading = true;
     const { toRate } = this.matchRatesSymmetric(this.currentTrack, nextTrack);
     const startAt = this.entryFor(nextTrack);
     try {
-      await this.playOnDeck(toIndex, nextTrack, startAt, 0, toRate);
+      await this.playOnDeck(transition.toIndex, nextTrack, startAt, 0, toRate);
+      // A skip or another takeover may have replaced this transition meanwhile.
+      if (!this.isCurrentTransition(transition)) return;
       this.getNextTrack?.(this.currentTrack, { commitId: nextTrack.id });
       this.manualTransition = true;
       this.log(`Mix manuale: ${this.currentTrack.name} -> ${nextTrack.name}`);
     } catch (error) {
-      const deck = this.decks[toIndex];
-      const now = this.context.currentTime;
-      deck.audio.pause();
-      deck.audio.src = "";
-      deck.rate = 1;
-      this.resetEq(deck, now);
-      deck.gain.gain.cancelScheduledValues(now);
-      deck.gain.gain.value = 0;
-      this.isTransitioning = false;
-      this.manualNext = null;
+      if (!this.isCurrentTransition(transition)) return;
+      this.cancelTransition();
+      this.decks[transition.toIndex].audio.src = "";
       this.log(`Mix manuale annullato: ${nextTrack.name} non parte (${error?.message ?? error})`);
     } finally {
-      this.manualLoading = false;
+      // Only clear our own loading flag: a newer transition may already have
+      // installed its own (and its load is still pending).
+      if (!this.transition || this.isCurrentTransition(transition)) this.manualLoading = false;
     }
   }
 
@@ -801,6 +1036,27 @@ export class AutoDjPlayer {
   log(message) {
     this.onLog?.(message);
   }
+
+  // Read-only view of both decks for verification from the browser console.
+  // Shows the exact end-state the transition lifecycle promises: the active deck
+  // at gain 1, rate 1, flat EQ; the idle deck silent and paused.
+  debugSnapshot() {
+    return this.decks.map((deck, index) => ({
+      deck: deck.name,
+      active: index === this.activeDeckIndex,
+      paused: deck.audio.paused,
+      src: deck.audio.src,
+      gain: deck.gain.gain.value,
+      rate: deck.rate,
+      playbackRate: deck.audio.playbackRate,
+      gliding: !!deck.glideTimer,
+      eq: {
+        low: deck.eq.low.gain.value,
+        mid: deck.eq.mid.gain.value,
+        high: deck.eq.high.gain.value
+      }
+    }));
+  }
 }
 
 function clamp(value, min, max) {
@@ -850,6 +1106,3 @@ function crossfadeGains(value, curve) {
   ];
 }
 
-function mod(value, m) {
-  return ((value % m) + m) % m;
-}

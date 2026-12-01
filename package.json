@@ -6,6 +6,7 @@
   "type": "module",
   "scripts": {
     "start": "python3 -m http.server 5173 -d src",
+    "test": "node --test tests/transition.test.mjs",
     "backend": ".venv/bin/uvicorn backend.app:app --host 127.0.0.1 --port 8765",
     "check:backend": ".venv/bin/python -m pip check && .venv/bin/python -m backend.selfcheck"
   },
