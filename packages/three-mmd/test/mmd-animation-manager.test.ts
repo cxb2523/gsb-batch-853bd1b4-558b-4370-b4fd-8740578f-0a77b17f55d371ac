@@ -295,6 +295,155 @@ describe('mMDAnimationManager', () => {
     expect(play).toHaveBeenCalledOnce()
   })
 
+  it('realigns audio to the loop phase when one update spans multiple cycles', () => {
+    let playing = false
+    const play = vi.fn(() => {
+      playing = true
+    })
+    const stop = vi.fn(() => {
+      playing = false
+    })
+    const audio = {
+      buffer: { duration: 4 },
+      get isPlaying() {
+        return playing
+      },
+      play,
+      stop,
+      type: 'Audio',
+    } as unknown as import('three').Audio
+    const manager = new MMDAnimationManager({ duration: 2.5 })
+
+    manager.add(audio, { delayTime: 1 })
+    // 9 seconds advances 3 full cycles and lands at phase 1.5, inside the
+    // active window, so playback must start for this cycle only.
+    manager.update(9)
+    expect(play).toHaveBeenCalledOnce()
+    expect(stop).not.toHaveBeenCalled()
+
+    // 2.5 seconds more returns to phase 1.5 after another wrap, which restarts
+    // the audio instead of keeping the previous cycle's playback.
+    manager.update(2.5)
+    expect(stop).toHaveBeenCalledOnce()
+    expect(play).toHaveBeenCalledTimes(2)
+
+    // 1.5 seconds more lands in the pre-delay phase of a fresh cycle, which
+    // stops the previous cycle's playback without restarting audio.
+    manager.update(1.5)
+    expect(stop).toHaveBeenCalledTimes(2)
+    expect(play).toHaveBeenCalledTimes(2)
+
+    // Reaching the delay phase restarts audio in this cycle.
+    manager.update(1)
+    expect(play).toHaveBeenCalledTimes(3)
+  })
+
+  it('keeps audio silent in the trailing silence after a short buffer', () => {
+    let playing = false
+    const play = vi.fn(() => {
+      playing = true
+    })
+    const stop = vi.fn(() => {
+      playing = false
+    })
+    const audio = {
+      buffer: { duration: 2 },
+      get isPlaying() {
+        return playing
+      },
+      play,
+      stop,
+      type: 'Audio',
+    } as unknown as import('three').Audio
+    const manager = new MMDAnimationManager({ duration: 10 })
+
+    manager.add(audio, { delayTime: 1 })
+    manager.update(2.5)
+    expect(play).toHaveBeenCalledOnce()
+
+    // Phase 3.5 is past delay + buffer (3), so the manager stops its own audio
+    // and must not play again during the remaining silence of the loop.
+    manager.update(1)
+    expect(stop).toHaveBeenCalledOnce()
+    manager.update(6)
+    expect(play).toHaveBeenCalledOnce()
+    expect(stop).toHaveBeenCalledOnce()
+
+    // The next cycle starts audio again only once its delay phase is reached.
+    manager.update(1)
+    expect(play).toHaveBeenCalledTimes(1)
+    manager.update(0.5)
+    expect(play).toHaveBeenCalledTimes(2)
+  })
+
+  it('leaves externally playing audio untouched when removed', () => {
+    let playing = true
+    const play = vi.fn(() => {
+      playing = true
+    })
+    const stop = vi.fn(() => {
+      playing = false
+    })
+    const audio = {
+      buffer: { duration: 4 },
+      get isPlaying() {
+        return playing
+      },
+      play,
+      stop,
+      type: 'Audio',
+    } as unknown as import('three').Audio
+    const manager = new MMDAnimationManager({ duration: 5 })
+
+    manager.add(audio)
+    manager.update(1)
+    manager.remove(audio)
+
+    expect(play).not.toHaveBeenCalled()
+    expect(stop).not.toHaveBeenCalled()
+    expect(audio.isPlaying).toBe(true)
+  })
+
+  it('stops only manager-started audio on dispose', () => {
+    let playing = false
+    const play = vi.fn(() => {
+      playing = true
+    })
+    const stop = vi.fn(() => {
+      playing = false
+    })
+    const managed = {
+      buffer: { duration: 4 },
+      get isPlaying() {
+        return playing
+      },
+      play,
+      stop,
+      type: 'Audio',
+    } as unknown as import('three').Audio
+    const manager = new MMDAnimationManager()
+
+    manager.add(managed)
+    manager.update(1)
+    expect(play).toHaveBeenCalledOnce()
+
+    manager.dispose()
+    expect(stop).toHaveBeenCalledOnce()
+  })
+
+  it('rejects adding the same audio twice', () => {
+    const audio = {
+      isPlaying: false,
+      play: vi.fn(),
+      stop: vi.fn(),
+      type: 'Audio',
+    } as unknown as import('three').Audio
+    const manager = new MMDAnimationManager()
+
+    manager.add(audio)
+    expect(() => manager.add(audio)).toThrow(/already been added/)
+  })
+
   it('removes one model without affecting other registered objects', () => {
     const first = createMmd('first')
     const second = createMmd('second')

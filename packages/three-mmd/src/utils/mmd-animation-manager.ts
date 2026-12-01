@@ -189,32 +189,74 @@ export class MMDAnimationManager {
     return this
   }
 
+  private startAudio() {
+    if (this.audio == null)
+      return
+
+    this.audioStarted = true
+    if (!this.audio.isPlaying) {
+      this.audio.play()
+      this.audioStartedByManager = true
+    }
+  }
+
+  private stopAudioIfStartedByManager() {
+    if (!this.audioStartedByManager || !this.audio?.isPlaying)
+      return
+
+    this.audio.stop()
+  }
+
   private updateAudio(delta: number) {
     if (this.audio == null)
       return
 
-    this.audioElapsed += delta
+    if (this.duration == null) {
+      // Without a global loop audio only ever starts once, after its delay.
+      this.audioElapsed += delta
 
-    if (this.duration != null) {
-      while (this.audioElapsed >= this.duration) {
-        this.audioElapsed -= this.duration
-        if (this.audio.isPlaying)
-          this.audio.stop()
-        this.audioStarted = false
-        this.audioStartedByManager = false
-      }
+      const audioEnd = this.audioDuration == null
+        ? Number.POSITIVE_INFINITY
+        : this.audioDelay + this.audioDuration
+
+      if (!this.audioStarted && this.audioElapsed >= this.audioDelay && this.audioElapsed <= audioEnd)
+        this.startAudio()
+
+      return
     }
 
-    const audioEnd = this.audioDuration == null
-      ? Number.POSITIVE_INFINITY
-      : this.audioDelay + this.audioDuration
+    const duration = this.duration
+    const elapsed = this.audioElapsed + delta
+    const wrapped = elapsed >= duration || elapsed < 0
+    let phase = elapsed % duration
+    if (phase < 0)
+      phase += duration
+    if (!Number.isFinite(phase))
+      phase = 0
+    this.audioElapsed = phase
 
-    if (!this.audioStarted && this.audioElapsed >= this.audioDelay && this.audioElapsed <= audioEnd) {
-      this.audioStarted = true
-      if (!this.audio.isPlaying) {
-        this.audio.play()
-        this.audioStartedByManager = true
-      }
+    // Every wrap returns the audio to its pre-delay state: playback from the
+    // previous cycle must not leak into the next one.
+    if (wrapped) {
+      this.stopAudioIfStartedByManager()
+      this.audioStarted = false
+      this.audioStartedByManager = false
+    }
+
+    // An audio shorter than the global loop is silent after its own buffer
+    // ends; that trailing silence must never restart it.
+    const audioEnd = this.audioDuration == null
+      ? duration
+      : Math.min(this.audioDelay + this.audioDuration, duration)
+
+    if (phase >= this.audioDelay && phase < audioEnd) {
+      if (!this.audioStarted)
+        this.startAudio()
+    }
+    else if (this.audioStarted) {
+      this.stopAudioIfStartedByManager()
+      this.audioStarted = false
+      this.audioStartedByManager = false
     }
   }
 
