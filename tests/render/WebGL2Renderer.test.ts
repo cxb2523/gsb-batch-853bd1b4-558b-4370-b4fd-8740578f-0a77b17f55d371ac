@@ -12,8 +12,10 @@ class MockBackend implements GpuBackend {
   /** Times `WEBGL_lose_context.loseContext()` was called on this backend's context. */
   contextReleases = 0;
   releaseThrows = false;
+  /** When true the GL reports itself lost without any canvas event reaching the renderer. */
+  glLost = false;
   private readonly gl = {
-    isContextLost: () => false,
+    isContextLost: () => this.glLost,
     getExtension: (name: string) =>
       name === "WEBGL_lose_context"
         ? {
@@ -382,5 +384,74 @@ describe("WebGL2Renderer context ownership", () => {
     expect(backends[0]!.destroyCount).toBe(0);
     renderer.dispose();
     expect(backends[0]!.destroyCount).toBe(1);
+  });
+
+  it("destroys the backend once when disposed while lost, without scheduling any restore retry", () => {
+    jest.useFakeTimers();
+    try {
+      const { renderer, backends, lose } = setup();
+      lose();
+      expect(renderer.isLost).toBe(true);
+      renderer.dispose();
+      renderer.dispose();
+      expect(backends[0]!.destroyCount).toBe(1);
+      expect(backends[0]!.contextReleases).toBe(1);
+      // No restore may run after disposal: advancing past every retry delay rebuilds nothing.
+      jest.advanceTimersByTime(60_000);
+      expect(backends).toHaveLength(1);
+      expect(backends[0]!.destroyCount).toBe(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("cancels an in-flight failed restore's pending retry when disposed, and never rebuilds", () => {
+    jest.useFakeTimers();
+    try {
+      const backends: MockBackend[] = [];
+      let creates = 0;
+      const canvas = new EventTarget() as unknown as HTMLCanvasElement;
+      const renderer = new WebGL2Renderer(canvas, {
+        createBackend: () => {
+          if (creates++ > 0) throw new Error("no WebGL2");
+          return backends[backends.push(new MockBackend()) - 1]!;
+        },
+      });
+      const errors = spyOn(console, "error").mockImplementation(() => {});
+      canvas.dispatchEvent(new Event("webglcontextlost", { cancelable: true }));
+      canvas.dispatchEvent(new Event("webglcontextrestored"));
+      expect(creates).toBe(2); // initial backend plus one failed rebuild attempt
+      renderer.dispose();
+      jest.advanceTimersByTime(60_000);
+      // The retry budget was never spent: disposal cancelled the pending timer.
+      expect(creates).toBe(2);
+      expect(backends[0]!.destroyCount).toBe(1);
+      errors.mockRestore();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("does not rebuild when the context is restored after disposal", () => {
+    const { renderer, backends, lose, restore } = setup();
+    lose();
+    renderer.dispose();
+    expect(backends[0]!.destroyCount).toBe(1);
+    restore();
+    // A late restore event reaches a disposed renderer: no new backend, no throw, no second destroy.
+    expect(backends).toHaveLength(1);
+    expect(backends[0]!.destroyCount).toBe(1);
+    renderer.dispose();
+    expect(backends[0]!.destroyCount).toBe(1);
+  });
+
+  it("releases a backend whose GL reports lost even though no loss event was dispatched", () => {
+    // The renderer's own `lost` flag stays false: only the authoritative GL state says the context is gone.
+    const { renderer, backend } = makeRenderer();
+    backend.glLost = true;
+    expect(renderer.isLost).toBe(true);
+    renderer.dispose();
+    expect(backend.destroyCount).toBe(1);
+    expect(backend.contextReleases).toBe(1);
   });
 });

@@ -50,7 +50,12 @@ function release(entry: Parked): void {
 }
 
 function usable(backend: GpuBackend): boolean {
-  return backend.getContext?.()?.isContextLost() === false;
+  try {
+    return backend.getContext?.()?.isContextLost() === false;
+  } catch {
+    // A backend whose context cannot even answer is as good as lost: never park or hand it out.
+    return false;
+  }
 }
 
 /**
@@ -66,12 +71,16 @@ export function acquirePlotCanvas(doc: Document): HTMLCanvasElement {
       continue;
     }
     unpark(entry);
-    const { canvas } = entry;
+    const { canvas, backend } = entry;
     // Drop what the last chart's layout and plugins put on the element (class, style, ARIA). The width and
     // height attributes stay: they are the drawing buffer, and removing them resets (reallocates) it. The
     // next chart resizes the canvas only if its plot area differs.
     for (const name of canvas.getAttributeNames()) if (name !== "width" && name !== "height") canvas.removeAttribute(name);
-    owned.set(canvas, entry.backend);
+    // Re-sync the backend's cached viewport to the canvas it is about to serve: it last tracked the previous
+    // chart's size (or no size at all, for an injected backend), so without this the first frame could clear
+    // and clip at a stale rectangle until the next resize. The drawing buffer itself is never reallocated.
+    backend.viewport(0, 0, canvas.width, canvas.height);
+    owned.set(canvas, backend);
     return canvas;
   }
   const canvas = doc.createElement("canvas");
@@ -97,7 +106,9 @@ export function adoptWarmBackend(canvas: HTMLCanvasElement): GpuBackend | undefi
 
 /**
  * Park a disposed chart's canvas and backend for the next chart. Returns false when the canvas is not
- * one this module made or its context is unusable, and the caller must release it as usual.
+ * one this module made or its context is lost (or cannot answer), and the caller must release it as
+ * usual. A backend from a lost context is never admitted: its GPU objects belong to a dead generation,
+ * and parking it would both leak the old context and hand the next chart an unusable backend.
  */
 export function parkPlotCanvas(canvas: HTMLCanvasElement, backend: GpuBackend): boolean {
   if (!owned.has(canvas) || !usable(backend)) return false;

@@ -68,7 +68,9 @@ export class SharedWebGLContext implements ChartRenderContext {
 
   /** @internal */
   detach(client: SharedWebGLRenderer): void {
-    this.clients.delete(client);
+    // `Set.delete` reports whether the client was still attached, so a second dispose (or a notify
+    // reaching an already detached renderer) cannot double-count a client or start two idle releases.
+    if (!this.clients.delete(client)) return;
     // Keep the context, programs, and stream for the next chart instead of paying for a new context and
     // program build when a page unmounts its charts and mounts others (route change, tab, list re-render).
     if (this.clients.size === 0 && this.canvas) this.cancelIdleRelease ??= keepWarm(() => this.teardownIfIdle());

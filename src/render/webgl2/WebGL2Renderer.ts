@@ -282,8 +282,12 @@ export class WebGL2Renderer implements ChartRenderer {
     this.lossListener = null;
     this.commands.length = 0;
     clearTimeout(this.retryTimer);
-    // A healthy chart canvas stays warm for the next chart instead of paying for a context release now and a new context later.
-    if (this.poolable && !this.lost && parkPlotCanvas(this.canvas, this.backend)) return;
+    this.retryTimer = undefined;
+    // A healthy chart canvas stays warm for the next chart instead of paying for a context release now and a new
+    // context later. `isLost` is authoritative (it also asks the GL itself), so a context that is lost but whose
+    // loss event the renderer never observed is never parked: the next chart would adopt a dead backend, and the
+    // old context would never be released.
+    if (this.poolable && !this.isLost && parkPlotCanvas(this.canvas, this.backend)) return;
     destroyBackend(this.backend);
   }
 
@@ -304,6 +308,7 @@ export class WebGL2Renderer implements ChartRenderer {
   /** Rebuild the backend on the restored context; on failure stay lost and retry a bounded number of times. */
   private restore(): void {
     clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
     if (this.disposed) return;
     // A restored context is a new generation: every object from the old one is invalid, so rebuild the backend.
     const previous = this.backend;
@@ -312,7 +317,8 @@ export class WebGL2Renderer implements ChartRenderer {
       next = this.createBackend(this.canvas);
     } catch (error) {
       console.error("BlazePlot failed to restore WebGL resources after context restoration.", error);
-      if (this.retries < RESTORE_RETRIES) this.retryTimer = setTimeout(() => this.restore(), 250 * 4 ** this.retries++);
+      // A dispose during the failed rebuild clears the timer and must not be undone by scheduling another retry.
+      if (!this.disposed && this.retries < RESTORE_RETRIES) this.retryTimer = setTimeout(() => this.restore(), 250 * 4 ** this.retries++);
       return;
     }
     next.prepare?.([...this.prepared]);
