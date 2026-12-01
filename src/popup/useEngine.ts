@@ -48,6 +48,12 @@ export interface TabState extends TabInfo {
   bands: Band[];
   gain: number;
   activePreset: string;
+  /**
+   * The ENGINE's per-tab runtime bypass flag, reported in every workspaceStatus. It is not saved
+   * anywhere and resets to false on every fresh capture. The popup's own `bypassed` is reconciled
+   * from this until the user toggles bypass locally this session — see bypassTouchedRef.
+   */
+  bypassed: boolean;
 }
 // Rebuild a tab's bands from the engine's eqFilters (defensive sanitize).
 const toBands = (eqFilters: any[]): Band[] =>
@@ -231,6 +237,15 @@ export function useEngine() {
   // bypass or an A/B slot later. Ephemeral by design: it is never written to storage, and it dies
   // with the popup. See src/lib/edit-state.ts for why it holds no copy of the curve.
   const previewRef = useRef<Preview>(NO_PREVIEW);
+  /**
+   * Whether THIS popup has toggled bypass itself. Until it has, the engine-reported per-tab flag is
+   * the authority and a status broadcast reconciles the preview to it — that is what makes the
+   * button render correctly after reopening the popup (or in a second popup) while a tab is already
+   * bypassed. After a local toggle, the popup leads and the echo of its own setBypass must not flip
+   * the preview back. Reset whenever the active tab leaves the captured set, so a re-capture (which
+   * always starts un-bypassed in the engine) can reconcile the button again.
+   */
+  const bypassTouchedRef = useRef(false);
   /**
    * The ONLY way to change what the engine is previewing.
    *
@@ -447,7 +462,8 @@ export function useEngine() {
         host: t.host || '',
         bands: toBands(t.eqFilters),
         gain: typeof t.gain === 'number' ? t.gain : 1,
-        activePreset: t.activePreset || ''
+        activePreset: t.activePreset || '',
+        bypassed: t.bypassed === true
       }));
       tabsRef.current = list;
       setTabs(list);
@@ -456,6 +472,22 @@ export function useEngine() {
         setSkipReason(null);
         setLastError(null);
         endFlight();
+      } else {
+        // The active tab is no longer captured (Stop / revoked stream). Its engine-side bypass died
+        // with the chain; re-arm reconciliation so the next capture — which starts un-bypassed —
+        // can set the button itself instead of inheriting this popup's stale listening state.
+        bypassTouchedRef.current = false;
+      }
+      // Reconcile the popup's bypass preview with the ENGINE's per-tab runtime state, but only
+      // until the user has toggled bypass in this popup. Afterwards the popup leads (its own
+      // setBypass broadcast would otherwise race and undo the optimistic toggle). This is the path
+      // that restores the correct badge when a popup is reopened against an already-bypassed tab.
+      if (!bypassTouchedRef.current && activeIdRef.current != null) {
+        const active = list.find((t) => t.id === activeIdRef.current);
+        const engineBypassed = !!active?.bypassed;
+        if (engineBypassed !== isBypassed(previewRef.current)) {
+          setPreview(engineBypassed ? previewForBypass(io.flatBands()) : NO_PREVIEW);
+        }
       }
       if (msg.sampleRate) setSampleRate(msg.sampleRate);
       if (msg.presets && Object.keys(msg.presets).length) setPresets(msg.presets);
@@ -942,6 +974,10 @@ export function useEngine() {
     // that just happened is the tab disappearing underneath the drag.
     flushPendingCommit();
     interacting.current = false;
+    // The engine-side bypass lived on the chain that just went away; a re-capture starts
+    // un-bypassed. Drop local ownership so the next engine status can reconcile the button instead
+    // of this popup insisting on a bypass that no longer exists.
+    bypassTouchedRef.current = false;
     setPreview(NO_PREVIEW);
   }, [captureState, flushPendingCommit]);
 
@@ -979,6 +1015,10 @@ export function useEngine() {
   // the user's volume. invariants.test.ts asserts the no-writer part on the source, because a
   // behavioural test would happily pass with a stray save in here.
   //
+  // The engine owns the audible switch: a single 'setBypass' message glides that tab's eleven
+  // filter gains to 0 dB (no rewire, no click) while the shared limiter keeps covering the mix. No
+  // flat curve is pushed over the real one — the engine retains the curve and reports it back.
+  //
   // Turning it OFF is a different thing and deliberately outside these markers: bypass is a draft
   // mode, so leaving it is where the draft becomes a save.
   const enterBypass = useCallback(() => {
@@ -988,11 +1028,10 @@ export function useEngine() {
       commitTimer.current = null;
     }
 
+    bypassTouchedRef.current = true;
     setPreview(previewForBypass(io.flatBands()));
     const id = activeIdRef.current;
-    // No activePreset in the payload: the engine only overwrites the label when it is defined, so
-    // the tab keeps showing which preset it is on while muted-flat.
-    if (id != null) io.toOffscreen('applySettings', { tabId: id, eqFilters: io.flatBands(), gain: sentGain(gainRef.current, io.flatBands()) });
+    if (id != null) io.toOffscreen('setBypass', { tabId: id, on: true });
   }, [setPreview]);
   // --- bypass:on:end --------------------------------------------------------------------------
 
@@ -1004,16 +1043,22 @@ export function useEngine() {
    * applyEverywhere reads storage through resolvedFor, and commitTarget updates rulesRef/globalRef
    * synchronously before its async write, so committing first is what makes the tab play the curve
    * the user just built rather than the one it had before they started.
+   *
+   * The audible side is a single 'setBypass' off: the engine glides its filter gains back to the
+   * stored targets. When a draft exists, commitTarget's applyEverywhere then re-pushes the edited
+   * curve (harmless — same targets, one glide); with no draft, applyEverywhere restores the tab's
+   * resolved curve explicitly.
    */
   const leaveBypass = useCallback(() => {
-
     const owed = commitOnUnbypass({ dirty: dirty.current });
     if (commitTimer.current) {
       clearTimeout(commitTimer.current);
       commitTimer.current = null;
     }
     interacting.current = false;
+    bypassTouchedRef.current = true;
     setPreview(NO_PREVIEW);
+    const id = activeIdRef.current;
     if (owed) {
       // Write ahead FIRST, and synchronously. Everything shaped under bypass was deliberately kept
       // out of the journal, so this draft has no recovery copy anywhere — and commitTarget's own
@@ -1021,8 +1066,15 @@ export function useEngine() {
       // away. Without this line, "bypass, shape it, switch bypass off, close" races that write and
       // loses the whole draft. commitTarget clears the journal itself once the write lands.
       recordJournal(true);
+      // The preview is already cleared, so commitTarget's applyEverywhere pushes the drafted curve
+      // to the engine. While still bypassed the engine stores it but keeps gains at 0 dB; the
+      // setBypass-off below then glides directly to that curve — one glide, never a detour through
+      // the pre-bypass one.
       commitTarget(bandsRef.current, gainRef.current, activeRef.current);
-    } else applyEverywhere(tabsRef.current); // commitTarget does its own applyEverywhere
+    } else {
+      applyEverywhere(tabsRef.current); // re-resolve the tab's saved curve while still bypassed
+    }
+    if (id != null) io.toOffscreen('setBypass', { tabId: id, on: false });
   }, [applyEverywhere, commitTarget, recordJournal, setPreview]);
 
   const toggleAutoGain = useCallback(() => {

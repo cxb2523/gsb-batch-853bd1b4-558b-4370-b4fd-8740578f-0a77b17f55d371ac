@@ -238,14 +238,20 @@ describe('cross-file invariants', () => {
     expect(appSrc, 'the graph needs the flag to show what is audible').toContain('bypassed={eng.bypassed}');
   });
 
-  it('a bypassed tab is sent flat, and a drag is not sent to it at all', () => {
+  it('a bypassed tab is driven by a setBypass message, and a drag is not sent to it at all', () => {
     const enter = useEngineSrc.match(/--- bypass:on:start[\s\S]*?--- bypass:on:end/)?.[0] ?? '';
-    expect(enter, 'entering bypass must send a flat curve').toContain('eqFilters: io.flatBands()');
-    // Bypass must not mute: it silences the equalizer, not the user's volume. It goes through
-    // sentGain like every other push, which on a flat curve is the identity — Auto Gain has
-    // nothing to compensate for when nothing is being boosted.
-    expect(enter, 'and must keep the master volume it found').toContain('gainRef.current');
-    expect(enter, 'bypass is not a mute').not.toMatch(/gain: 0[,\s}]/);
+    expect(enter, 'entering bypass must ask the engine to bypass the tab').toContain(
+      "io.toOffscreen('setBypass', { tabId: id, on: true })"
+    );
+    // Bypass is an engine-side runtime state, not a flat curve pushed over the real one: entering
+    // it must NOT overwrite the tab's stored curve with flat bands — the engine retains and reports
+    // the real curve so the graph stays editable and un-bypass restores it exactly.
+    expect(enter, 'entering bypass must not push a flat curve over the real one').not.toContain(
+      'eqFilters: io.flatBands()'
+    );
+    // Bypass must not mute: it silences the equalizer, not the user's volume. The engine keeps the
+    // chain (including postGain) wired, so no gain payload is sent on the way in.
+    expect(enter, 'bypass is not a mute and must not touch the master gain').not.toMatch(/gain:\s/);
 
     // The live handlers each push their own message and never consulted the preview, so the guard
     // has to be at those two sites. Only the eleven filters are gated: modifyGain keeps flowing,
@@ -257,6 +263,13 @@ describe('cross-file invariants', () => {
 
     const gain = useEngineSrc.match(/const onGainLive = useCallback\([\s\S]*?\n  \);/)?.[0] ?? '';
     expect(gain, 'the master volume stays audible under bypass').not.toContain('sendsBandsToActiveTab(');
+
+    // Leaving bypass is a setBypass-off message too, so the engine performs the click-free glide
+    // back to its retained curve.
+    const leave = useEngineSrc.match(/const leaveBypass = useCallback\([\s\S]*?\n  \}, \[/)?.[0] ?? '';
+    expect(leave, 'leaving bypass must switch the engine flag off').toContain(
+      "io.toOffscreen('setBypass', { tabId: id, on: false })"
+    );
   });
 
   it('one undo, owned by one reset, cleared by a write and not by a clock', () => {

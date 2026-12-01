@@ -556,9 +556,16 @@ export default function App() {
                     <span className="truncate text-[13px] text-foreground" title={t.title}>
                       {t.title || tr('tabs.untitled')}
                     </span>
-                    <span className="truncate text-[11px] text-muted-foreground/80">
-                      {t.host || tr('tabs.local')}
-                      {t.activePreset ? ' · ' + t.activePreset : ''}
+                    <span className="flex items-center gap-1.5 truncate text-[11px] text-muted-foreground/80">
+                      <span className="truncate">
+                        {t.host || tr('tabs.local')}
+                        {t.activePreset ? ' · ' + t.activePreset : ''}
+                      </span>
+                      {t.bypassed && (
+                        <span className="shrink-0 rounded border border-destructive/40 px-1 py-px font-semibold text-destructive">
+                          {tr('eq.bypassOn')}
+                        </span>
+                      )}
                     </span>
                   </div>
                   <button
