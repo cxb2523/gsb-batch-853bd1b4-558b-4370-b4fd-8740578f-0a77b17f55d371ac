@@ -6,17 +6,28 @@ class VexelWebGLRenderer {
         this.gl = null;
         this.programs = {};
         this.buffers = {};
+        this.textures = [];
         this.initialized = false;
         this.maxTextureSize = 4096;
         this.batchSize = 1000;
         this.drawCalls = 0;
+        // Saved Canvas2D state so we can restore it when switching back.
+        this._originalCanvas = null;
+        this._originalCtx = null;
+        this._glCanvas = null;
     }
 
     init() {
+        if (this.initialized) return true;
+
+        const originalCanvas = this.vexel.canvas;
+        const originalCtx = this.vexel.ctx;
+
         const canvas = document.createElement('canvas');
-        canvas.width = this.vexel.width;
-        canvas.height = this.vexel.height;
-        canvas.style.cssText = this.vexel.canvas.style.cssText;
+        // Keep the backing-store size and CSS in sync with the canvas we replace.
+        canvas.width = (originalCanvas && originalCanvas.width) || this.vexel.width;
+        canvas.height = (originalCanvas && originalCanvas.height) || this.vexel.height;
+        canvas.style.cssText = originalCanvas ? originalCanvas.style.cssText : '';
 
         this.gl = canvas.getContext('webgl2', {
             alpha: true,
@@ -37,19 +48,49 @@ class VexelWebGLRenderer {
 
         if (!this.gl) {
             console.warn('WebGL not supported, falling back to Canvas2D');
+            this.gl = null;
             return false;
         }
 
-        this.vexel.canvas.parentNode.replaceChild(canvas, this.vexel.canvas);
+        // Only swap the canvas in once we know WebGL is usable, and remember
+        // the original Canvas2D canvas/context so they can be restored later.
+        this._originalCanvas = originalCanvas;
+        this._originalCtx = originalCtx;
+        this._glCanvas = canvas;
+
+        if (originalCanvas && originalCanvas.parentNode) {
+            originalCanvas.parentNode.replaceChild(canvas, originalCanvas);
+        }
         this.vexel.canvas = canvas;
         this.vexel.ctx = this.gl;
 
-        this._createShaders();
-        this._createBuffers();
-        this._setupState();
+        try {
+            this._createShaders();
+            this._createBuffers();
+            this._setupState();
+        } catch (e) {
+            console.warn('WebGL setup failed, falling back to Canvas2D', e);
+            this.destroy();
+            return false;
+        }
 
         this.initialized = true;
         return true;
+    }
+
+    restoreCanvas() {
+        if (!this._originalCanvas) return;
+
+        const glCanvas = this._glCanvas;
+        if (glCanvas && glCanvas.parentNode) {
+            glCanvas.parentNode.replaceChild(this._originalCanvas, glCanvas);
+        }
+        this.vexel.canvas = this._originalCanvas;
+        this.vexel.ctx = this._originalCtx;
+
+        this._glCanvas = null;
+        this._originalCanvas = null;
+        this._originalCtx = null;
     }
 
     _createShaders() {
@@ -367,6 +408,7 @@ class VexelWebGLRenderer {
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        this.textures.push(texture);
         return texture;
     }
 
@@ -383,13 +425,23 @@ class VexelWebGLRenderer {
         const gl = this.gl;
         if (gl) {
             for (const key of Object.keys(this.buffers)) {
-                gl.deleteBuffer(this.buffers[key]);
+                if (this.buffers[key]) gl.deleteBuffer(this.buffers[key]);
             }
             for (const key of Object.keys(this.programs)) {
-                gl.deleteProgram(this.programs[key].program);
+                const entry = this.programs[key];
+                if (entry && entry.program) gl.deleteProgram(entry.program);
+            }
+            for (const texture of this.textures) {
+                if (texture) gl.deleteTexture(texture);
             }
         }
+        this.buffers = {};
+        this.programs = {};
+        this.textures = [];
+        this.gl = null;
         this.initialized = false;
+        // Give the original Canvas2D canvas/context back to the vexel instance.
+        this.restoreCanvas();
     }
 }
 

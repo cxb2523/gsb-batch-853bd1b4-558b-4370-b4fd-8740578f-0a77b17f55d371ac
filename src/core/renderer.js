@@ -30,15 +30,21 @@ class VexelRenderer {
             backend = 'canvas2d';
         }
 
-        if (backend === 'webgl' || backend === 'webgl2') {
-            if (this.webglRenderer) {
-                this.backend = backend;
-                return;
-            }
+        if (backend === 'canvas2d') {
+            // Tearing down WebGL releases its GL resources and restores the
+            // original Canvas2D canvas/context on the vexel instance.
+            this._teardownWebGL();
+            this.backend = 'canvas2d';
+            this.dirty = true;
+            return;
+        }
+
+        if (!this.webglRenderer) {
             const initialized = this._initWebGL(backend);
             if (!initialized) {
                 console.warn('WebGL initialization failed. Using canvas2d.');
                 this.backend = 'canvas2d';
+                this.dirty = true;
                 return;
             }
         }
@@ -49,17 +55,42 @@ class VexelRenderer {
 
     _initWebGL(backend) {
         if (typeof window === 'undefined') return false;
-        if (this.webglRenderer) return true;
+        if (this.webglRenderer) return this.webglRenderer.initialized;
 
         const VexelWebGLRenderer = window.VexelWebGLRenderer;
         if (!VexelWebGLRenderer) return false;
 
-        this.webglRenderer = new VexelWebGLRenderer(this.vexel);
-        const ok = this.webglRenderer.init();
+        const renderer = new VexelWebGLRenderer(this.vexel);
+        let ok = false;
+        try {
+            ok = renderer.init() === true;
+        } catch (e) {
+            console.warn('WebGL initialization threw:', e);
+            ok = false;
+        }
+
         if (ok) {
-            this.backend = backend;
+            this.webglRenderer = renderer;
+        } else {
+            // Never keep a half-initialized renderer around: release whatever
+            // it allocated and make sure the Canvas2D canvas is restored, so a
+            // later setBackend('webgl') starts from a clean slate and retries.
+            try {
+                if (typeof renderer.destroy === 'function') renderer.destroy();
+            } catch (e) { /* best effort cleanup */ }
+            this.webglRenderer = null;
         }
         return ok;
+    }
+
+    _teardownWebGL() {
+        if (!this.webglRenderer) return;
+        try {
+            this.webglRenderer.destroy();
+        } catch (e) {
+            console.warn('Error while destroying WebGL renderer:', e);
+        }
+        this.webglRenderer = null;
     }
 
     render() {
@@ -147,7 +178,7 @@ class VexelRenderer {
 
         this.webglRenderer.begin();
 
-        const visibleShapes = this.vexel.canvas
+        const visibleShapes = (this.vexel.canvas && typeof this.vexel.canvas.getVisibleShapes === 'function')
             ? this.vexel.canvas.getVisibleShapes(this.vexel.shapes)
             : this.vexel.shapes.filter(s => s.visible !== false);
 
@@ -369,10 +400,8 @@ class VexelRenderer {
     }
 
     destroy() {
-        if (this.webglRenderer) {
-            this.webglRenderer.destroy();
-            this.webglRenderer = null;
-        }
+        // Idempotent: _teardownWebGL() is a no-op once webglRenderer is null.
+        this._teardownWebGL();
     }
 }
 
