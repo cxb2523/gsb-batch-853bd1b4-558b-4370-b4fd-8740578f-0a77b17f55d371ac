@@ -301,9 +301,39 @@ function onsets(mono, sr) {
   return out;
 }
 
-function checkAudio(wavB64, marks, shots) {
-  if (!wavB64) return { id: 'audio-sync', status: 'WARN', items: [], summary: 'no renderAudio: sync not checked' };
-  const { mono, sr, peak } = readWav(Buffer.from(wavB64, 'base64'));
+// Render the score for the CURRENT format exactly once. The returned track may depend on the canvas
+// size (the same film renders a different track in 16:9 and 9:16), so this is never shared across
+// formats. A missing/empty return or a thrown error must not crash lint: it becomes a structured
+// result that turns the audio-sync check into an explicit WARN while every other check still runs.
+async function renderTrack(page) {
+  try {
+    return await page.evaluate(async () => {
+      try {
+        if (typeof __anim.renderAudio !== 'function') return { ok: false, reason: 'work has no __anim.renderAudio()' };
+        const b64 = await __anim.renderAudio();
+        if (b64 === null || b64 === undefined || b64 === '') return { ok: false, reason: 'renderAudio() returned an empty value' };
+        return { ok: true, b64 };
+      } catch (e) {
+        return { ok: false, reason: 'renderAudio() threw: ' + (e && e.message ? e.message : String(e)) };
+      }
+    });
+  } catch (e) {                       // evaluate itself failing (target closed, serialization, ...)
+    return { ok: false, reason: 'audio render failed: ' + (e && e.message ? e.message : String(e)) };
+  }
+}
+
+function checkAudio(audio, marks, shots) {
+  // No usable track for this format: explicit WARN, never a throw out of lint.
+  if (!audio || !audio.ok) {
+    const reason = audio && audio.reason ? audio.reason : 'audio unavailable';
+    return { id: 'audio-sync', status: 'WARN', items: [`WARN ${reason}; sync not checked`], summary: `${reason}; sync not checked` };
+  }
+  let mono, sr, peak;
+  try { ({ mono, sr, peak } = readWav(Buffer.from(audio.b64, 'base64'))); }
+  catch (e) {
+    const reason = `renderAudio output is not readable 16-bit PCM WAV (${e && e.message ? e.message : String(e)})`;
+    return { id: 'audio-sync', status: 'WARN', items: [`WARN ${reason}; sync not checked`], summary: `${reason}; sync not checked` };
+  }
   const on = onsets(mono, sr), items = []; let hit = 0;
   for (const m of marks) {
     const near = on.reduce((b, o) => Math.abs(o - m) < Math.abs(b - m) ? o : b, Infinity);
@@ -343,6 +373,10 @@ async function lintFormat(html, format, step, audioCache) {
     const fps = await page.evaluate(() => __anim.fps || 30), D = meta.duration;
     const times = []; for (let i = 0; i * step < D - 1e-9; i++) times.push(+(i * step).toFixed(4));
     if (D - 1 / fps > times.at(-1) + 1e-6) times.push(+(D - 1 / fps).toFixed(4));   // always judge the last frame (loop point)
+    // Each format samples independently: drop any anchor/state a previous format's sampling left in the
+    // page so no still-run or neighbour state can leak across formats (a fresh page already has none;
+    // this makes the boundary explicit and safe even if a page is ever reused).
+    await page.evaluate(() => { const L = window.__lint; if (L) { delete L.anchor; delete L.sm; delete L.sx; } });
     const samples = [];
     for (const t of times) {
       const r = await sampleAt(page, t);
@@ -351,12 +385,14 @@ async function lintFormat(html, format, step, audioCache) {
       const seen = r.texts.filter(d => d.a >= VISIBLE_ALPHA && area(d.box) >= 1 && onScreen(d.box, W, H));
       r.vis = seen.filter(d => d.k >= MAP_SCALE); r.map = seen.filter(d => d.k < MAP_SCALE); samples.push(r);
     }
-    if (audioCache.b64 === undefined) audioCache.b64 = await page.evaluate(async () => __anim.renderAudio ? await __anim.renderAudio() : null);
+    // audioCache is a fresh, format-scoped object handed in from main, so the track renders once for
+    // THIS format and a later format can never read the previous format's canvas-dependent track.
+    if (audioCache.audio === undefined) audioCache.audio = await renderTrack(page);
     const shots = meta.shots;
     const checks = [
       checkTextSize(samples, W, H, shots), checkSafeArea(samples, W, H, shots), checkOverlap(samples, shots, step),
       checkStatic(samples, shots), checkEmpty(samples, shots), checkShots(shots, D, fps),
-      checkAudio(audioCache.b64, meta.marks, shots), checkDensity(samples, W, H, shots),
+      checkAudio(audioCache.audio, meta.marks, shots), checkDensity(samples, W, H, shots),
     ];
     return { format, duration: D, samples: samples.length, step, secs: +((Date.now() - t0) / 1000).toFixed(1), checks };
   } finally { await browser.close(); }
@@ -382,8 +418,10 @@ function printReport(html, r) {
 const a = parseArgs(process.argv.slice(2));
 if (!a._[0]) { console.log('usage: node harness/lint.mjs <work/index.html> [--format 16x9|9x16|4x5 | --all-formats] [--json out.json] [--step 0.1]'); process.exit(2); }
 const formats = a['all-formats'] ? ['16x9', '9x16'] : [a.format || '16x9'];   // 16:9 and 9:16 are the formats every work ships
-const step = Number(a.step || 0.1), audioCache = {}, results = [];
-for (const f of formats) { const r = await lintFormat(a._[0], f, step, audioCache); printReport(a._[0], r); results.push(r); }
+const step = Number(a.step || 0.1), results = [];
+// One cache per format: the score is rendered lazily on the first check of that format and reused only
+// within it. Switching formats starts from an empty cache, so a canvas-size-dependent track is never reused.
+for (const f of formats) { const r = await lintFormat(a._[0], f, step, {}); printReport(a._[0], r); results.push(r); }
 if (a.json) { ensureDir(path.dirname(path.resolve(a.json))); fs.writeFileSync(a.json, JSON.stringify({ file: a._[0], results }, null, 2)); }
 const fails = results.reduce((n, r) => n + r.checks.filter(c => c.status === 'FAIL').length, 0);
 console.log(fails ? `\nlint: ${fails} FAIL` : '\nlint: OK (0 FAIL)');
