@@ -64,7 +64,7 @@ import {
   cacheReuseLayout,
   computeCacheSourceRect,
   scaleRatioInBounds,
-  zoomExtendRatioInBounds,
+  scaledReuseRatioInBounds,
 } from './scene-cache-math'
 import {
   type ThemeResolver,
@@ -171,7 +171,8 @@ export type RendererOptions = {
  *   - `'present'`       cache hit, 1:1 blit (cheapest path)
  *   - `'extend'`        same-zoom pan past margin, shift + strip blit
  *   - `'scaled'`        mid-zoom scaled blit (no re-rasterization)
- *   - `'scaled-extend'` mid-zoom-out, scale-blit center + redraw perimeter
+ *   - `'scaled-extend'` mid-zoom-out, scale-blit center + redraw only the
+ *                       exposed perimeter strips (cache reuse)
  *   - `'full'`          full re-render (cache invalidated)
  */
 export type StaticDrawPath = 'idle' | 'present' | 'extend' | 'scaled' | 'scaled-extend' | 'full'
@@ -781,14 +782,20 @@ export const createRenderer = (opts: RendererOptions): Renderer => {
 
   /**
    * Zoom-out analog of {@link extendCache}: keeps the existing cache
-   * pixels by scale-blitting them into a smaller central rect of the
-   * cache canvas (at the new lower zoom), then rasterizes only the
+   * center pixels by scale-blitting them into a smaller central rect of
+   * the cache canvas (at the new lower zoom), then rasterizes only the
    * exposed perimeter strips. Mirrors the pan-extend pattern but for
    * the radial-grow case.
    *
    * Center pixels become transiently blurry by the zoom ratio; the
    * perimeter is crisp. The motion-end full re-render fires after the
-   * gesture and restores crispness everywhere. Pre: `layout.valid`.
+   * gesture and restores crispness everywhere.
+   *
+   * Pre: `layout.valid` — the dest rect lies entirely inside the new
+   * cache canvas. The scale-blit is clipped to `dest` so the source's
+   * own sub-pixel edges can't spill past it, and the perimeter strips
+   * are rasterized against the exact integer complement of `dest`, so
+   * the seam is pixel-exact.
    */
   const extendCacheScaled = (camera: CameraState, layout: CacheReuseLayout): void => {
     const cache = ensureCacheSurface()
@@ -812,9 +819,19 @@ export const createRenderer = (opts: RendererOptions): Renderer => {
     sctx.clearRect(0, 0, cacheW, cacheH)
     sctx.drawImage(cache.canvas, 0, 0)
 
-    // Clear cache, scale-blit snapshot into the dest rect.
+    // Clear cache, scale-blit snapshot into the dest rect. Clip to the
+    // dest rect first: the bilinear resample of the source's outermost
+    // pixels can bleed slightly past `dest`'s edges, which would then
+    // sit *over* the crisp strip rasterization below (the strips are
+    // painted after) or leave a translucent fringe where they meet.
+    // Clipping pins the blurred center exactly to the integer dest
+    // rect the layout derived, so the two layers share one edge.
     cache.ctx.setTransform(1, 0, 0, 1, 0, 0)
     cache.ctx.clearRect(0, 0, cacheW, cacheH)
+    cache.ctx.save()
+    cache.ctx.beginPath()
+    cache.ctx.rect(layout.dest.x, layout.dest.y, layout.dest.w, layout.dest.h)
+    cache.ctx.clip()
     cache.ctx.drawImage(
       scaledExtendScratch,
       layout.dest.x,
@@ -822,14 +839,19 @@ export const createRenderer = (opts: RendererOptions): Renderer => {
       layout.dest.w,
       layout.dest.h,
     )
+    cache.ctx.restore()
 
     // Recenter the cache reference frame on the new view.
     cacheCamX = camera.x
     cacheCamY = camera.y
     cacheCamZ = camera.z
 
-    // Rasterize the four perimeter strips at the new zoom. Skip any
-    // zero-area strip (a side with no exposure).
+    // Rasterize the four perimeter strips at the new zoom. Each strip
+    // is the exact integer complement of `dest` (see `cacheReuseLayout`),
+    // so together with the clipped center they tile the cache with no
+    // gap or overlap. Skip any zero-area strip (a side with no
+    // exposure). The strips repaint the background too, so no
+    // transparent band is left between center and edge.
     const strips = [
       layout.strips.top,
       layout.strips.bottom,
@@ -1015,22 +1037,26 @@ export const createRenderer = (opts: RendererOptions): Renderer => {
   const SCALED_BLIT_MAX_RATIO = 4
 
   /**
-   * Min zoom-out ratio for the scaled-extend tier (tier 2.7). Below
-   * this, the bilinear blur over the dest rect is pronounced enough
-   * that the visible seam between the blurred center and the crisp
-   * perimeter strip becomes noticeable (especially in dark themes —
-   * a bilinear average between a bright node-edge pixel and the dark
-   * background pixel creates a medium-gray pixel right at the dest
-   * rect's edge, reading as a faint bright line against the dark
-   * surround). Above this ratio, the scale factor is mild enough
-   * (≤ 1.25×) that the blur is imperceptible. The trade-off vs the
-   * perf win:
-   *   ratio 0.9: ~19% of cache is perimeter → ~5× faster than tier 3
-   *   ratio 0.8: ~36% → ~3× faster      (kept as the cap)
-   *   ratio 0.7: ~51% → ~2× faster      (now falls through to tier 3)
-   *   ratio 0.5: ~75% → barely faster   (always falls through)
+   * Zoom-out ratio window for the scaled-reuse tier (tier 2.7). Only a
+   * zoom-OUT with `viewZ / cacheZ` in `[SCALED_REUSE_MIN_RATIO, 1)`
+   * reuses the cache: below the floor the center is downsampled enough
+   * that its bilinear softening reads as a visible block against the
+   * crisp perimeter (and the strip is so large a full render is
+   * competitive); at or above 1 there is nothing to reuse (tier 2.5
+   * serves a same-or-higher zoom).
+   *
+   * The floor must sit BELOW where the viewport first outgrows the
+   * cached area, or this tier can never fire. With the default margin
+   * the viewport stops fitting at `ratio = viewport / (viewport + 2·margin)`
+   * = 800 / 1312 ≈ 0.61, so the old 0.8 floor made the tier dead code —
+   * every exposing zoom-out fell straight to a full re-render (the
+   * stutter this tier exists to remove). 0.5 reuses down to a 2×
+   * zoom-out; below that the perimeter dominates and tier 3 wins anyway.
+   *   ratio 0.7: ~51% of cache is perimeter → ~2× faster than tier 3
+   *   ratio 0.6: ~66% → ~1.5× faster
+   *   ratio 0.5: ~75% → barely faster (kept as the cap)
    */
-  const SCALED_EXTEND_MIN_RATIO = 0.8
+  const SCALED_REUSE_RATIO = { minRatio: 0.5, maxRatio: 1 } as const
 
   /**
    * Static-layer paint entry point. Tiers, cheapest first:
@@ -1039,8 +1065,11 @@ export const createRenderer = (opts: RendererOptions): Renderer => {
    *        shift + repaint the exposed strip, then blit
    *   2.5. cache valid + zoom changed (mid-gesture) + cache still
    *        covers + within ratio cap → blit scaled, no re-rasterize
-   *   3.   otherwise (stale content, big zoom jump, big pan jump) →
-   *        full re-render
+   *   2.7. cache valid + zoom-out that exposes uncached perimeter but
+   *        within the reuse window → scale-blit the center + repaint
+   *        only the exposed strips
+   *   3.   otherwise (stale content, big zoom jump, big pan jump,
+   *        reuse rect pushed off-cache) → full re-render
    */
   const paintStatic = (): void => {
     const camera = store.getCamera()
@@ -1081,7 +1110,11 @@ export const createRenderer = (opts: RendererOptions): Renderer => {
         lastDrawPath = 'scaled'
         return
       }
-      if (zoomExtendRatioInBounds(cacheCam.camZ, view.camZ, SCALED_EXTEND_MIN_RATIO)) {
+      // Tier 2.7. Guarded on the zoom-out window; `layout.valid` false
+      // (dest pushed off-canvas by a large pan, or a zoom-in whose dest
+      // overflows the cache) falls through to the full re-render rather
+      // than blitting a clipped/offset image.
+      if (scaledReuseRatioInBounds(cacheCam.camZ, view.camZ, SCALED_REUSE_RATIO)) {
         const layout = cacheReuseLayout(cacheCam, view)
         if (layout.valid) {
           extendCacheScaled(camera, layout)

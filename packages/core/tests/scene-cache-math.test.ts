@@ -6,6 +6,7 @@ import {
   cacheReuseLayout,
   computeCacheSourceRect,
   scaleRatioInBounds,
+  scaledReuseRatioInBounds,
   zoomExtendRatioInBounds,
 } from '../src/render/scene-cache-math'
 
@@ -287,6 +288,40 @@ describe('cacheReuseLayout', () => {
   })
 })
 
+describe('scaledReuseRatioInBounds', () => {
+  const band = { minRatio: 0.5, maxRatio: 1 }
+
+  test('zoom-out inside the band is in bounds', () => {
+    expect(scaledReuseRatioInBounds(1, 0.7, band)).toBe(true)
+    expect(scaledReuseRatioInBounds(1, 0.5, band)).toBe(true) // floor (inclusive)
+    expect(scaledReuseRatioInBounds(2, 1.1, band)).toBe(true) // ratio 0.55
+  })
+
+  test('below the floor is out of bounds', () => {
+    expect(scaledReuseRatioInBounds(1, 0.49, band)).toBe(false)
+    expect(scaledReuseRatioInBounds(1, 0.1, band)).toBe(false)
+  })
+
+  test('identity and zoom-in are out of bounds (ratio ≥ 1)', () => {
+    expect(scaledReuseRatioInBounds(1, 1, band)).toBe(false)
+    expect(scaledReuseRatioInBounds(1, 1.2, band)).toBe(false)
+  })
+
+  test('a maxRatio below 1 narrows the upper window', () => {
+    const narrow = { minRatio: 0.5, maxRatio: 0.75 }
+    expect(scaledReuseRatioInBounds(1, 0.7, narrow)).toBe(true)
+    expect(scaledReuseRatioInBounds(1, 0.8, narrow)).toBe(false)
+  })
+
+  test('rejects malformed bounds and nonpositive inputs', () => {
+    expect(scaledReuseRatioInBounds(0, 0.7, band)).toBe(false)
+    expect(scaledReuseRatioInBounds(1, 0, band)).toBe(false)
+    expect(scaledReuseRatioInBounds(1, 0.7, { minRatio: 0, maxRatio: 1 })).toBe(false)
+    expect(scaledReuseRatioInBounds(1, 0.7, { minRatio: 0.8, maxRatio: 0.5 })).toBe(false)
+    expect(scaledReuseRatioInBounds(1, 0.7, { minRatio: 0.5, maxRatio: 1.5 })).toBe(false)
+  })
+})
+
 describe('zoomExtendRatioInBounds', () => {
   test('moderate zoom-out is in bounds', () => {
     expect(zoomExtendRatioInBounds(1, 0.8, 0.5)).toBe(true)
@@ -314,5 +349,81 @@ describe('zoomExtendRatioInBounds', () => {
     expect(zoomExtendRatioInBounds(1, 1, 0)).toBe(false)
     expect(zoomExtendRatioInBounds(1, 1, 1)).toBe(false)
     expect(zoomExtendRatioInBounds(-1, 1, 0.5)).toBe(false)
+  })
+})
+
+describe('cacheReuseLayout — strips tile the dest complement exactly', () => {
+  /** Total device-pixel area a set of rects covers. */
+  const area = (r: { w: number; h: number }) => Math.max(0, r.w) * Math.max(0, r.h)
+
+  /**
+   * Asserts the four strips + dest are pairwise disjoint and together
+   * cover the whole cache canvas with no gap or overlap. This is the
+   * "seamless integer-pixel join" invariant at the area level: any
+   * uncovered or doubly-covered pixel would break these sums.
+   */
+  const expectTiling = (r: ReturnType<typeof cacheReuseLayout>, w: number, h: number) => {
+    const { dest, strips } = r
+    const parts = [dest, strips.top, strips.bottom, strips.left, strips.right]
+    // No pairwise overlap among non-empty rects.
+    for (let i = 0; i < parts.length; i++) {
+      for (let j = i + 1; j < parts.length; j++) {
+        const a = parts[i]!
+        const b = parts[j]!
+        if (a.w <= 0 || a.h <= 0 || b.w <= 0 || b.h <= 0) continue
+        const overlapW = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x)
+        const overlapH = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y)
+        expect(overlapW <= 0 || overlapH <= 0).toBe(true)
+      }
+    }
+    // Areas sum to the full canvas — nothing uncovered.
+    const total = parts.reduce((sum, p) => sum + area(p), 0)
+    expect(total).toBe(w * h)
+  }
+
+  test('mid zoom-out: strips + dest tile the cache with no gap/overlap', () => {
+    const r = cacheReuseLayout(makeCache(), makeView({ camZ: 0.7 }))
+    expect(r.valid).toBe(true)
+    expectTiling(r, 1056, 856)
+  })
+
+  test('zoom-out with pan: tiling still exact', () => {
+    const r = cacheReuseLayout(makeCache(), makeView({ camX: 37, camY: -21, camZ: 0.66 }))
+    expect(r.valid).toBe(true)
+    expectTiling(r, 1056, 856)
+  })
+
+  test('DPR=2 mid zoom-out: tiling exact in device px', () => {
+    const r = cacheReuseLayout(
+      makeCache({ dpr: 2, widthDevicePx: 2112, heightDevicePx: 1712 }),
+      makeView({ camZ: 0.72 }),
+    )
+    expect(r.valid).toBe(true)
+    expectTiling(r, 2112, 1712)
+  })
+
+  test('zoom-in (dest overflows): valid=false, strips never negative', () => {
+    const r = cacheReuseLayout(makeCache(), makeView({ camZ: 1.5 }))
+    expect(r.valid).toBe(false)
+    for (const s of [r.strips.top, r.strips.bottom, r.strips.left, r.strips.right]) {
+      expect(s.w).toBeGreaterThanOrEqual(0)
+      expect(s.h).toBeGreaterThanOrEqual(0)
+    }
+  })
+
+  test('large pan pushes dest off-cache: valid=false', () => {
+    const r = cacheReuseLayout(makeCache(), makeView({ camX: 2000, camZ: 0.7 }))
+    expect(r.valid).toBe(false)
+  })
+
+  test('zero-size exposure on one side leaves a zero-area strip, not a gap elsewhere', () => {
+    // Pan exactly so dest sits flush against the top edge (destY = 0).
+    // Pick camY so rawDestY rounds to 0; then top strip is empty and
+    // the rest must still tile.
+    const r = cacheReuseLayout(makeCache(), makeView({ camY: -60, camZ: 0.7 }))
+    if (r.valid) {
+      expect(r.strips.top.h).toBe(Math.max(0, r.dest.y))
+      expectTiling(r, 1056, 856)
+    }
   })
 })

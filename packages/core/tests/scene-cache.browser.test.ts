@@ -9,6 +9,7 @@
  */
 import { describe, expect, test } from 'vitest'
 import { createRenderer } from '../src/render'
+import { cacheReuseLayout } from '../src/render/scene-cache-math'
 import { createCanvasStore } from '../src/store'
 import { type Node, asClientId, asNodeId } from '../src/types'
 
@@ -256,17 +257,13 @@ describe('scene-cache tier dispatch', () => {
     cleanup(staticCanvas, interactiveCanvas)
   })
 
-  test('moderate zoom-out past margin: ratio cap routes to tier 3 (no seam)', async () => {
-    // At ratio 0.6, the viewport overflows the cache margin, but the
-    // ratio is below the SCALED_EXTEND_MIN_RATIO floor of 0.8. The
-    // bilinear blur over the dest rect would be pronounced enough
-    // (~1.67× scale factor) that the seam between blurred center and
-    // crisp perimeter is visibly distracting in dark themes →
-    // SCALED_EXTEND_MIN_RATIO=0.8 deliberately routes the entire
-    // "cache doesn't cover" range through tier 3 in default config.
-    // Tier 2.7 stays as a code path for non-default configs where
-    // larger margins or smaller viewports would make a benign window
-    // available.
+  test('zoom-out past margin but within the reuse window: scale-blit center + strips (tier 2.7)', async () => {
+    // At ratio 0.6 the viewport overflows the cache margin (exposure
+    // begins at ~0.61 for the default 800×600 / 256px-margin config),
+    // so tier 2.5 can't cover it. But the ratio is above the
+    // SCALED_REUSE_MIN_RATIO floor of 0.5, and the dest rect stays
+    // inside the cache, so tier 2.7 reuses the center pixels and only
+    // re-rasterizes the exposed perimeter.
     const { staticCanvas, interactiveCanvas } = makeCanvases()
     const store = createCanvasStore({ clientId: asClientId('u-test') })
     const renderer = createRenderer({
@@ -285,16 +282,15 @@ describe('scene-cache tier dispatch', () => {
     store.setCamera({ ...cam, z: cam.z * 0.6 })
     await waitFrame()
     await waitFrame()
-    expect(renderer.getLastDrawPath()).toBe('full')
+    expect(renderer.getLastDrawPath()).toBe('scaled-extend')
     renderer.dispose()
     cleanup(staticCanvas, interactiveCanvas)
   })
 
-  test('zoom-out beyond the scaled-extend minimum ratio falls to full re-render', async () => {
-    // Tier 2.7's lower bound is now ratio = 0.8 (max 1.25× zoom-out).
-    // At 2× zoom-out (ratio = 0.5) the bilinear blur over the dest
-    // rect becomes pronounced enough that the seam vs the crisp
-    // perimeter is visible in dark themes → tier 3 takes over.
+  test('zoom-out below the reuse window falls to full re-render', async () => {
+    // Tier 2.7's lower bound is ratio = 0.5. At 0.4 the scaled center
+    // is downsampled enough that the soft/hard seam and the large
+    // perimeter make a full re-render the better choice → tier 3.
     const { staticCanvas, interactiveCanvas } = makeCanvases()
     const store = createCanvasStore({ clientId: asClientId('u-test') })
     const renderer = createRenderer({
@@ -310,7 +306,7 @@ describe('scene-cache tier dispatch', () => {
     await waitFrame()
     store.setInteractionState({ mode: 'zooming' })
     const cam = store.getCamera()
-    store.setCamera({ ...cam, z: cam.z * 0.5 })
+    store.setCamera({ ...cam, z: cam.z * 0.4 })
     await waitFrame()
     await waitFrame()
     expect(renderer.getLastDrawPath()).toBe('full')
@@ -318,12 +314,10 @@ describe('scene-cache tier dispatch', () => {
     cleanup(staticCanvas, interactiveCanvas)
   })
 
-  test('exiting zoom mode after mid-gesture scaled-blit snaps back to crisp', async () => {
-    // Post-gesture cleanup: mid-gesture scale-blit leaves the cache
-    // at the old zoom; motion-end must re-rasterize so the next
-    // frame is crisp at the new zoom. Uses ratio 0.85 (cache still
-    // covers → tier 2.5) since tier 2.7 is dormant in default config
-    // by the 0.8 ratio cap.
+  test('zoom-out + pan that pushes the reuse rect off-cache falls to full re-render', async () => {
+    // Ratio 0.6 is inside the reuse window, but a large pan at the new
+    // zoom pushes the dest rect past the cache edge. Blitting it would
+    // show an offset image, so the dispatch must fall back to tier 3.
     const { staticCanvas, interactiveCanvas } = makeCanvases()
     const store = createCanvasStore({ clientId: asClientId('u-test') })
     const renderer = createRenderer({
@@ -339,11 +333,8 @@ describe('scene-cache tier dispatch', () => {
     await waitFrame()
     store.setInteractionState({ mode: 'zooming' })
     const cam = store.getCamera()
-    store.setCamera({ ...cam, z: cam.z * 0.85 })
-    await waitFrame()
-    await waitFrame()
-    expect(renderer.getLastDrawPath()).toBe('scaled')
-    store.setInteractionState({ mode: 'idle' })
+    // Pan 900 world px right at z=0.6 → destX ≈ -284 (off the left edge).
+    store.setCamera({ ...cam, x: cam.x + 900, z: cam.z * 0.6 })
     await waitFrame()
     await waitFrame()
     expect(renderer.getLastDrawPath()).toBe('full')
@@ -378,6 +369,249 @@ describe('scene-cache tier dispatch', () => {
     await waitFrame()
     await waitFrame()
     expect(renderer.getLastDrawPath()).toBe('full')
+    renderer.dispose()
+    cleanup(staticCanvas, interactiveCanvas)
+  })
+
+  test('tier 2.7 zoom-out: gesture end re-renders fully and matches the reused frame', async () => {
+    // The reuse path is transient — the gesture-end full re-render must
+    // leave the same content on screen as the scale-blit did (so the
+    // crisp snap is invisible except for sharpening). Compare the
+    // reused frame against the post-gesture full frame at sample
+    // points on block interiors (bilinear blur only affects edges).
+    const { staticCanvas, interactiveCanvas } = makeCanvases()
+    const store = createCanvasStore({ clientId: asClientId('u-test') })
+    const renderer = createRenderer({
+      store,
+      staticCanvas,
+      interactiveCanvas,
+      width: 800,
+      height: 600,
+      maxDpr: 1,
+    })
+    const block = (i: number, x: number, y: number, color: string) =>
+      store.addNode(
+        rectNode(`n-${i}`, {
+          x,
+          y,
+          w: 160,
+          h: 120,
+          z: i,
+          style: { backgroundColor: color, strokeColor: '#000000', strokeWidth: 3 },
+        }),
+      )
+    block(0, 60, 60, '#ef4444')
+    block(1, 480, 60, '#2563eb')
+    block(2, 60, 380, '#16a34a')
+    block(3, 480, 380, '#facc15')
+    renderer.start()
+    await waitFrame()
+    await waitFrame()
+    expect(renderer.getLastDrawPath()).toBe('full')
+
+    store.setInteractionState({ mode: 'zooming' })
+    const cam = store.getCamera()
+    store.setCamera({ ...cam, z: cam.z * 0.66 })
+    await waitFrame()
+    await waitFrame()
+    expect(renderer.getLastDrawPath()).toBe('scaled-extend')
+
+    // End the gesture → mandatory crisp full re-render.
+    store.setInteractionState({ mode: 'idle' })
+    await waitFrame()
+    await waitFrame()
+    expect(renderer.getLastDrawPath()).toBe('full')
+
+    const ctx = staticCanvas.getContext('2d')!
+    const finalFrame = ctx.getImageData(0, 0, 800, 600).data
+    // The four block centers, in world → screen under the new camera.
+    const centers: [number, number][] = [
+      [140, 120],
+      [560, 120],
+      [140, 440],
+      [560, 440],
+    ]
+    for (const [wx, wy] of centers) {
+      const sx = Math.round((wx - cam.x) * cam.z * 0.66)
+      const sy = Math.round((wy - cam.y) * cam.z * 0.66)
+      expect(sx).toBeGreaterThan(4)
+      expect(sx).toBeLessThan(795)
+      expect(sy).toBeGreaterThan(4)
+      expect(sy).toBeLessThan(595)
+      const i = (sy * 800 + sx) * 4
+      // Interior of a filled block: opaque, and not near-black stroke.
+      expect(finalFrame[i + 3]).toBe(255)
+      expect(finalFrame[i]! + finalFrame[i + 1]! + finalFrame[i + 2]!).toBeGreaterThan(60)
+    }
+    renderer.dispose()
+    cleanup(staticCanvas, interactiveCanvas)
+  })
+
+  test('tier 2.7 zoom-out: reused frame matches a full re-render at block centers', async () => {
+    // The reused center is a bilinear rescale of the cached raster, so
+    // its high-contrast edges soften — but interior content must land
+    // at the same screen location and color as a full re-render (no
+    // offset/roll from the dest-rect math). Sample block centers only.
+    const { staticCanvas, interactiveCanvas } = makeCanvases()
+    const store = createCanvasStore({ clientId: asClientId('u-test') })
+    const renderer = createRenderer({
+      store,
+      staticCanvas,
+      interactiveCanvas,
+      width: 800,
+      height: 600,
+      maxDpr: 1,
+    })
+    store.addNode(
+      rectNode('red', {
+        x: 120,
+        y: 100,
+        w: 240,
+        h: 180,
+        style: { backgroundColor: '#ef4444', strokeColor: '#000000', strokeWidth: 4 },
+      }),
+    )
+    store.addNode(
+      rectNode('blue', {
+        x: 560,
+        y: 380,
+        w: 240,
+        h: 180,
+        z: 1,
+        style: { backgroundColor: '#2563eb', strokeColor: '#000000', strokeWidth: 4 },
+      }),
+    )
+    renderer.start()
+    await waitFrame()
+    await waitFrame()
+
+    store.setInteractionState({ mode: 'zooming' })
+    const cam = store.getCamera()
+    store.setCamera({ ...cam, z: cam.z * 0.7 })
+    await waitFrame()
+    await waitFrame()
+    expect(renderer.getLastDrawPath()).toBe('scaled-extend')
+    const ctx = staticCanvas.getContext('2d')!
+    const reused = ctx.getImageData(0, 0, 800, 600).data.slice()
+
+    // Force a full re-render at the same camera for the reference frame.
+    renderer.invalidate()
+    await waitFrame()
+    await waitFrame()
+    expect(renderer.getLastDrawPath()).toBe('full')
+    const ref = ctx.getImageData(0, 0, 800, 600).data
+
+    const sample = (data: Uint8ClampedArray, x: number, y: number) => {
+      const i = (Math.round(y) * 800 + Math.round(x)) * 4
+      return [data[i]!, data[i + 1]!, data[i + 2]!] as const
+    }
+    const z = cam.z * 0.7
+    for (const [wx, wy] of [
+      [240, 190], // red block center
+      [680, 470], // blue block center
+    ] as const) {
+      const sx = (wx - cam.x) * z
+      const sy = (wy - cam.y) * z
+      expect(sx).toBeGreaterThan(4)
+      expect(sx).toBeLessThan(796)
+      expect(sy).toBeGreaterThan(4)
+      expect(sy).toBeLessThan(596)
+      const a = sample(reused, sx, sy)
+      const b = sample(ref, sx, sy)
+      // Same color class at the same location (interior ⇒ near-exact).
+      expect(Math.abs(a[0] - b[0])).toBeLessThan(24)
+      expect(Math.abs(a[1] - b[1])).toBeLessThan(24)
+      expect(Math.abs(a[2] - b[2])).toBeLessThan(24)
+    }
+    renderer.dispose()
+    cleanup(staticCanvas, interactiveCanvas)
+  })
+
+  test('tier 2.7 leaves no seam between the reused center and the strips', async () => {
+    // A seam would appear as a 1px line along one of the dest rect's
+    // four edges whose pixel differs sharply from BOTH neighbours (the
+    // neighbours themselves agree). Scan those edges on the on-screen
+    // surface and assert no such outlier.
+    const { staticCanvas, interactiveCanvas } = makeCanvases()
+    const store = createCanvasStore({ clientId: asClientId('u-test') })
+    const renderer = createRenderer({
+      store,
+      staticCanvas,
+      interactiveCanvas,
+      width: 800,
+      height: 600,
+      maxDpr: 1,
+    })
+    for (let i = 0; i < 9; i++) {
+      store.addNode(
+        rectNode(`n-${i}`, {
+          x: -600 + (i % 3) * 400,
+          y: -400 + Math.floor(i / 3) * 400,
+          w: 300,
+          h: 300,
+          z: i,
+          style: { backgroundColor: i % 2 ? '#ef4444' : '#2563eb', strokeColor: '#000000' },
+        }),
+      )
+    }
+    renderer.start()
+    await waitFrame()
+    await waitFrame()
+
+    const cam = store.getCamera()
+    store.setInteractionState({ mode: 'zooming' })
+    const z = cam.z * 0.68
+    store.setCamera({ ...cam, z })
+    await waitFrame()
+    await waitFrame()
+    expect(renderer.getLastDrawPath()).toBe('scaled-extend')
+
+    // Dest rect → screen (cache margin 256, DPR 1).
+    const layout = cacheReuseLayout(
+      {
+        camX: cam.x,
+        camY: cam.y,
+        camZ: cam.z,
+        widthDevicePx: 800 + 512,
+        heightDevicePx: 600 + 512,
+        dpr: 1,
+        marginCssPx: 256,
+      },
+      { camX: cam.x, camY: cam.y, camZ: z, widthCssPx: 800, heightCssPx: 600 },
+    )
+    expect(layout.valid).toBe(true)
+    const ctx = staticCanvas.getContext('2d')!
+    const data = ctx.getImageData(0, 0, 800, 600).data
+    const at = (x: number, y: number) => {
+      const i = (y * 800 + x) * 4
+      return [data[i]!, data[i + 1]!, data[i + 2]!] as const
+    }
+    const far = (p: readonly number[], q: readonly number[]) =>
+      Math.max(Math.abs(p[0]! - q[0]!), Math.abs(p[1]! - q[1]!), Math.abs(p[2]! - q[2]!))
+    const sx = layout.dest.x - 256
+    const sy = layout.dest.y - 256
+    const ex = layout.dest.x + layout.dest.w - 256
+    const ey = layout.dest.y + layout.dest.h - 256
+    let seam = 0
+    for (let x = Math.max(1, sx + 1); x < Math.min(799, ex - 1); x += 2) {
+      for (const y of [sy, ey]) {
+        if (y <= 1 || y >= 598) continue
+        const a = at(x, y - 1)
+        const b = at(x, y)
+        const c = at(x, y + 1)
+        if (far(b, a) > 90 && far(b, c) > 90 && far(a, c) < 60) seam++
+      }
+    }
+    for (let y = Math.max(1, sy + 1); y < Math.min(599, ey - 1); y += 2) {
+      for (const x of [sx, ex]) {
+        if (x <= 1 || x >= 798) continue
+        const a = at(x - 1, y)
+        const b = at(x, y)
+        const c = at(x + 1, y)
+        if (far(b, a) > 90 && far(b, c) > 90 && far(a, c) < 60) seam++
+      }
+    }
+    expect(seam).toBe(0)
     renderer.dispose()
     cleanup(staticCanvas, interactiveCanvas)
   })

@@ -55,7 +55,7 @@ new view:
 | **1 present** | cache fresh, zoom unchanged, viewport still inside the 256px margin | **pure blit** of a cache sub-rect | `presentStatic` / `cacheSourceOffset` `:768` |
 | **2 extend** | panned *past* the margin, cache still overlaps | shift pixels + rasterize only the exposed **L-strip** | `extendCache` |
 | **2.5 scaled** | zoom changed mid-gesture, cache covers viewport, ratio ≤ `SCALED_BLIT_MAX_RATIO = 4` | **scaled blit** (browser interpolates) — no raster | `presentStaticScaled` |
-| **2.7 scaled-extend** | zoom-out exposing perimeter, ratio ≥ `SCALED_EXTEND_MIN_RATIO = 0.8` | scale-blit center + rasterize **perimeter strips** only | `extendCacheScaled` / `cacheReuseLayout` |
+| **2.7 scaled-reuse** | zoom-out exposing perimeter, ratio in `[SCALED_REUSE_MIN_RATIO = 0.5, 1)`, reuse rect inside the cache | scale-blit center + rasterize **perimeter strips** only | `extendCacheScaled` / `cacheReuseLayout` |
 | **3 full** | stale content (edit), big zoom drift, or off-cache jump | **re-rasterize the whole scene** | `renderFullCache` |
 
 Tiers 2.5 / 2.7 are gated on `mode === 'zooming'` (`:964`). So a zoom gesture is **N cheap
@@ -73,12 +73,21 @@ repaints.
   browser interpolates).
 - **`cacheCoversViewport` / `scaleRatioInBounds`** (`:72,88`) — the tier-2.5 guards.
 - **`cacheReuseLayout(cache, view)`** (`:132`) — tier 2.7: where to scale-blit the old pixels in the
-  new (lower-zoom) cache, plus the four perimeter strips to redraw. Corners are rounded so the dest
-  edge and the strip edge land on the same pixel (else a faint bilinear seam shows in dark themes).
+  new (lower-zoom) cache, plus the four perimeter strips to redraw. Corners are rounded to integer
+  device pixels so the dest edge and the strip edges land on the same pixel; the strip rects are the
+  exact integer complement of `dest` (top/bottom span full width, left/right take `dest`'s row band),
+  so the four strips plus `dest` tile the cache with no gap or overlap — the seam-free-join invariant.
+  The renderer clips the center scale-blit to `dest` so bilinear bleed can't spill onto the crisp
+  strips, then rasterizes each non-empty strip.
 
-The ratio caps are tuned with explicit perf-vs-blur numbers (`renderer.ts:911`–`:927`): e.g. at
-zoom-out ratio 0.8, ~36% of the cache is perimeter → ~3× faster than a full render (kept as the cap);
-at 0.7 it's ~51% → only ~2× → falls through to tier 3 instead.
+The ratio window is a real, reachable one. The viewport first outgrows the cache at
+`ratio = viewport / (viewport + 2·margin)` = 800 / 1312 ≈ 0.61 for the default config, so the floor
+must sit *below* that or tier 2.7 is dead code — every exposing zoom-out would fall to a full
+re-render (the stutter this tier exists to remove). `SCALED_REUSE_MIN_RATIO = 0.5` reuses down to a 2×
+zoom-out; beyond that the perimeter dominates: at ratio 0.7 ~51% of the cache is perimeter → ~2×
+faster than a full render; at 0.5 ~75% → barely faster, so 0.5 is the floor. Independently of the
+ratio, `cacheReuseLayout` reports `valid: false` when combined zoom + pan pushes the reuse rect off the
+cache canvas; the dispatch then falls through to tier 3 rather than blitting an offset/clipped image.
 
 ## 6. What keeps the *rare* rasterizations cheap
 
@@ -99,7 +108,8 @@ When a `full` or `extend` raster does run, three mechanisms bound its cost:
 
 - **Small pan** (drag within 256px): tier 1 every frame — pure blits, zero raster.
 - **Longer pan**: tier 2 — each frame rasterizes only the thin strip that scrolled in.
-- **Zoom gesture**: tier 2.5 (or 2.7 on zoom-out) every frame — scaled blits, zero raster — then one
+- **Zoom gesture**: tier 2.5 (zoom-in / within-margin) every frame — scaled blits, zero raster; tier 2.7
+  on a zoom-out that exposes perimeter — scale-blit the center + rasterize only the strips — then one
   tier-3 full render when the gesture ends and `mode` leaves `'zooming'`.
 - **Edit** (add/move/restyle a node): `'change'` → `cacheStale` → one tier-3 full render, bounded by
   culling + the sorted-id cache.
