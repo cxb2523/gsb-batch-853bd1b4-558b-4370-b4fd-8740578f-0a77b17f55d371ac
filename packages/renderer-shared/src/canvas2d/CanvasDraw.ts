@@ -96,8 +96,10 @@ const MAX_STATIC_CANVAS_AREA = 16_777_216;
 // camera scale, and pixel ratio it was rendered at, which the blit needs to
 // map it to screen. The bitmap holds `scale * pixelRatio` pixels per world unit.
 // `requestedRatio` is the renderer's ratio at recording time (`pixelRatio` may
-// be lower when the caps forced it down); `rerecord` renders the same items
-// again, without storing the result under the cache key.
+// be lower when the caps forced it down); the blit callback also writes the
+// ratio it last answered into it, so a failed re-record is not retried until
+// the ratio changes again. `rerecord` renders the same items again, without
+// storing the result under the cache key.
 interface StaticCache<TCanvas> {
     canvas: TCanvas;
     worldBounds: { minX: number; minY: number; maxX: number; maxY: number };
@@ -137,6 +139,14 @@ export class CanvasDraw<
         screenToWorld: (x, y) => this.transformer.screenToWorld(x, y),
     };
     private staticCaches = new Map<string, StaticCache<TCanvas>>();
+    /**
+     * Live static layer registrations keyed by their cacheKey. A cacheKey may
+     * only own one layer at a time: re-registering a key evicts the entry here
+     * so the old blit callback leaves the layer instead of stacking on top.
+     */
+    private staticRegistrations = new Map<string, DrawHandle>();
+    /** Reverse index of {@link staticRegistrations}, keyed by the handle id. */
+    private staticHandleKeys = new Map<symbol, string>();
     private warnedStaticCacheDisabled = false;
     private textBounds = new CanvasTextBounds();
 
@@ -891,6 +901,39 @@ export class CanvasDraw<
     }
 
     /**
+     * Evict the layer registration that previously owned `cacheKey`, if any.
+     * Runs before a `drawStatic*` call records its replacement so the old blit
+     * callback leaves the layer (no double layer) and the old bitmap is
+     * released, even when the caller did not remove the old handle itself.
+     * Releasing through {@link releaseStaticRegistration} also covers the case
+     * where the old cache had already been dropped by `clearStaticCache`.
+     */
+    private evictStaticRegistration(cacheKey: string) {
+        const previous = this.staticRegistrations.get(cacheKey);
+        if (previous) {
+            this.layers.remove(previous);
+            this.releaseStaticRegistration(previous);
+        }
+    }
+
+    /**
+     * Forget a removed static registration and release the offscreen cache it
+     * owned, so the bitmap reference does not outlive its layer. A cache only
+     * `clearStaticCache` dropped is already gone, so this stays a no-op then.
+     */
+    private releaseStaticRegistration(handle: DrawHandle) {
+        const key = this.staticHandleKeys.get(handle.id);
+        if (key === undefined) {
+            return;
+        }
+        this.staticHandleKeys.delete(handle.id);
+        if (this.staticRegistrations.get(key)?.id === handle.id) {
+            this.staticRegistrations.delete(key);
+            this.staticCaches.delete(key);
+        }
+    }
+
+    /**
      * Render `items` into a new offscreen canvas for a `drawStatic*`
      * registration and store it under `cacheKey`, replacing any earlier entry.
      *
@@ -1062,7 +1105,7 @@ export class CanvasDraw<
         }
         let current = cache;
 
-        return this.register(layer, options, ({ ctx, config, topLeft }) => {
+        const handle = this.register(layer, options, ({ ctx, config, topLeft }) => {
             // A pixel-ratio change (browser zoom, another monitor) re-backs the
             // visible canvas, so re-record once at the new ratio (and the
             // current scale) to stay 1:1 with it. A failed re-record keeps the
@@ -1161,6 +1204,13 @@ export class CanvasDraw<
                 );
             }
         });
+
+        // Ownership of the cache key: release paths (removeDrawHandle,
+        // clearLayer, clearAll, and a same-key re-registration) find the blit
+        // callback through these indexes to retire it with its bitmap.
+        this.staticRegistrations.set(cacheKey, handle);
+        this.staticHandleKeys.set(handle.id, cacheKey);
+        return handle;
     }
 
     /**
@@ -1172,6 +1222,11 @@ export class CanvasDraw<
      * @param layer Layer order
      */
     drawStaticRect(items: Array<Rect>, cacheKey: string, layer: number = 1, options?: RendererClipOptions): DrawHandle {
+        // Same cacheKey again: retire the previous layer and its bitmap first
+        // so the scene never stacks two blit callbacks for one key. Runs
+        // before recording, so a recording that falls back to dynamic drawing
+        // still leaves the old static layer removed.
+        this.evictStaticRegistration(cacheKey);
         let lastFillStyle: string | CanvasGradientLike | undefined;
         let lastStrokeStyle: string | undefined;
         // The cache is built in one pass, so this memo spans that whole pass.
@@ -1273,6 +1328,9 @@ export class CanvasDraw<
         layer: number = 1,
         options?: RendererClipOptions,
     ): DrawHandle {
+        // Same cacheKey again: retire the previous layer and its bitmap first
+        // so the scene never stacks two blit callbacks for one key.
+        this.evictStaticRegistration(cacheKey);
         const cache = this.createStaticCache(
             items,
             cacheKey,
@@ -1347,6 +1405,9 @@ export class CanvasDraw<
         layer: number = 1,
         options?: RendererClipOptions,
     ): DrawHandle {
+        // Same cacheKey again: retire the previous layer and its bitmap first
+        // so the scene never stacks two blit callbacks for one key.
+        this.evictStaticRegistration(cacheKey);
         let lastFillStyle: string | CanvasGradientLike | undefined;
         let lastStrokeStyle: string | undefined;
         const gradients = new Map<string, CanvasGradientLike>();
@@ -1425,16 +1486,21 @@ export class CanvasDraw<
      */
     /**
      * Remove a specific draw callback by handle.
-     * Does not clear other callbacks on the same layer.
+     * Does not clear other callbacks on the same layer. A removed static
+     * registration also releases the offscreen cache it owned; other cache
+     * keys keep their bitmaps.
      */
     removeDrawHandle(handle: DrawHandle) {
         this.drawChanges.remove(handle);
         this.layers.remove(handle);
+        this.releaseStaticRegistration(handle);
     }
 
     /**
      * Clear all draw callbacks from a specific layer.
      * Use this before redrawing dynamic content to prevent accumulation.
+     * Static registrations on the layer release their offscreen caches;
+     * registrations on other layers (and their cache keys) are untouched.
      * @param layer Layer index to clear.
      * @example
      * ```ts
@@ -1445,12 +1511,24 @@ export class CanvasDraw<
      */
     clearLayer(layer: number) {
         this.drawChanges.clear(layer);
+        // Snapshot the affected registrations first: releasing mutates the
+        // indexes while this map is being iterated.
+        const removedKeys = [...this.staticRegistrations.entries()]
+            .filter(([, handle]) => handle.layer === layer)
+            .map(([key]) => key);
         this.layers.clear(layer);
+        for (const key of removedKeys) {
+            const handle = this.staticRegistrations.get(key);
+            if (handle) {
+                this.releaseStaticRegistration(handle);
+            }
+        }
     }
 
     /**
      * Clear all draw callbacks from all layers.
-     * Useful for complete scene reset.
+     * Useful for complete scene reset. Every static registration is gone, so
+     * every offscreen cache it owned is released too.
      * @example
      * ```ts
      * engine.clearAll();
@@ -1460,6 +1538,9 @@ export class CanvasDraw<
     clearAll() {
         this.drawChanges.clear();
         this.layers.clear();
+        this.staticRegistrations.clear();
+        this.staticHandleKeys.clear();
+        this.staticCaches.clear();
     }
 
     /**
@@ -1468,6 +1549,8 @@ export class CanvasDraw<
     destroy() {
         this.drawChanges.clear();
         this.textBounds.clear();
+        this.staticRegistrations.clear();
+        this.staticHandleKeys.clear();
         this.staticCaches.clear();
         this.layers.clear();
     }
