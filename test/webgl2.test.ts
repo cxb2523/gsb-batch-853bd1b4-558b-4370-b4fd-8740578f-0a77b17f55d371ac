@@ -513,5 +513,190 @@ describe("WebGL2Backend", () => {
       // Objects from before the loss died with that context; everything made since is freed.
       expect(created.slice(restoredFrom).filter((o) => !o.deleted)).toEqual([]);
     });
+
+    it("creates a target's framebuffer and texture on first use and keeps both alive while in use", () => {
+      const { gl, created, calls } = fakeGL();
+      const draw = new Draw(new WebGL2Backend(gl), false);
+      draw.begin("#000", 100, 50, 1);
+      const t = draw.createTarget(8, 8);
+      // Creating the target object itself allocates nothing.
+      expect(created.filter((o) => o.kind === "Framebuffer")).toHaveLength(0);
+      draw.into(t, () => draw.rect(0, 0, 4, 4, "#fff"));
+      const fbo = created.filter((o) => o.kind === "Framebuffer");
+      const targetTex = created.filter((o) => o.kind === "Texture");
+      // White texture plus the target's: nothing else.
+      expect(fbo).toHaveLength(1);
+      expect(targetTex).toHaveLength(2);
+      expect(fbo[0]!.deleted).toBe(false);
+      expect(targetTex[1]!.deleted).toBe(false);
+      // The target's texture is attached to its framebuffer as the colour output.
+      const attach = calls.findLast((c) => c.name === "framebufferTexture2D");
+      expect(attach?.args.slice(1)).toEqual(["COLOR_ATTACHMENT0", "TEXTURE_2D", targetTex[1], 0]);
+      // Sampling the target afterwards binds the same texture, rather than making a second one.
+      draw.sprite(t, 4, 4);
+      draw.end();
+      expect(created.filter((o) => o.kind === "Texture")).toHaveLength(2);
+      expect(fbo[0]!.deleted).toBe(false);
+    });
+
+    it("recreates an old target's framebuffer and texture, blank, after a context loss and restore", () => {
+      const { gl, created, fire, calls } = fakeGL();
+      const draw = new Draw(new WebGL2Backend(gl), false);
+      draw.begin("#000", 100, 50, 1);
+      const t = draw.createTarget(8, 8);
+      draw.into(t, () => draw.rect(0, 0, 4, 4, "#fff"));
+      draw.sprite(t, 4, 4);
+      draw.end();
+      const deadFbo = created.filter((o) => o.kind === "Framebuffer")[0]!;
+      const deadTex = created.filter((o) => o.kind === "Texture")[1]!;
+      fire("webglcontextlost");
+      expect(draw.contextLost).toBe(true);
+      fire("webglcontextrestored");
+      expect(draw.contextLost).toBe(false);
+      calls.length = 0;
+      draw.begin("#000", 100, 50, 1);
+      // The same RenderTarget object is drawn into again: fresh GPU objects, not the dead handles.
+      expect(() => draw.into(t, () => draw.rect(0, 0, 2, 2, "#fff"))).not.toThrow();
+      expect(calls.filter((c) => c.name === "createFramebuffer")).toHaveLength(1);
+      expect(calls.filter((c) => c.name === "createTexture")).toHaveLength(1);
+      const liveFbo = created.filter((o) => o.kind === "Framebuffer").at(-1)!;
+      const liveTex = created.filter((o) => o.kind === "Texture").at(-1)!;
+      expect(liveFbo).not.toBe(deadFbo);
+      expect(liveTex).not.toBe(deadTex);
+      expect(liveFbo.deleted).toBe(false);
+      expect(liveTex.deleted).toBe(false);
+      // The rebuilt target starts blank: targetStore() issues a transparent clear while it is bound.
+      const made = calls.slice(calls.findIndex((c) => c.name === "createTexture"));
+      expect(made.find((c) => c.name === "clearColor")?.args).toEqual([0, 0, 0, 0]);
+      expect(made.some((c) => c.name === "clear" && c.args[0] === "COLOR_BUFFER_BIT")).toBe(true);
+      // The restored target can still be sampled and then drawn again.
+      expect(() => draw.sprite(t, 4, 4)).not.toThrow();
+      draw.end();
+      draw.begin("#000", 100, 50, 1);
+      expect(() => draw.into(t, () => draw.rect(0, 0, 1, 1, "#fff"))).not.toThrow();
+      // No second allocation: the rebuilt store is reused.
+      expect(calls.filter((c) => c.name === "createFramebuffer")).toHaveLength(1);
+      draw.end();
+    });
+
+    it("rebuilds a target after disposeTarget whether it is next drawn into or only sampled", () => {
+      const { gl, created, calls } = fakeGL();
+      const draw = new Draw(new WebGL2Backend(gl), false);
+      draw.begin("#000", 100, 50, 1);
+      const t = draw.createTarget(8, 8);
+      draw.into(t, () => {});
+      draw.sprite(t, 4, 4);
+      draw.end();
+      const oldFbo = created.filter((o) => o.kind === "Framebuffer")[0]!;
+      const oldTex = created.filter((o) => o.kind === "Texture")[1]!;
+      draw.disposeTarget(t);
+      expect(oldFbo.deleted).toBe(true);
+      expect(oldTex.deleted).toBe(true);
+      calls.length = 0;
+      // Next use is a sample, not a draw-into: the texture must be recreated, never a deleted object re-bound.
+      draw.begin("#000", 100, 50, 1);
+      draw.sprite(t, 4, 4);
+      draw.end();
+      expect(calls.filter((c) => c.name === "createFramebuffer")).toHaveLength(1);
+      expect(calls.filter((c) => c.name === "createTexture")).toHaveLength(1);
+      const rebuiltTex = created.filter((o) => o.kind === "Texture").at(-1)!;
+      expect(rebuiltTex).not.toBe(oldTex);
+      expect(rebuiltTex.deleted).toBe(false);
+      const bound = calls.findLast((c) => c.name === "bindTexture");
+      expect(bound?.args[1]).toBe(rebuiltTex);
+      // And drawing into it again uses the rebuilt store, with no third allocation.
+      draw.begin("#000", 100, 50, 1);
+      draw.into(t, () => draw.rect(0, 0, 1, 1, "#fff"));
+      draw.end();
+      expect(calls.filter((c) => c.name === "createFramebuffer")).toHaveLength(1);
+      expect(created.filter((o) => o.kind === "Framebuffer").at(-1)!.deleted).toBe(false);
+    });
+
+    it("leaves no dangling textures-table entry for a disposed target across repeated dispose/recreate cycles", () => {
+      const { gl, created, calls } = fakeGL();
+      const backend = new WebGL2Backend(gl);
+      const draw = new Draw(backend, false);
+      const t = draw.createTarget(8, 8);
+      for (let cycle = 0; cycle < 3; cycle++) {
+        draw.begin("#000", 100, 50, 1);
+        draw.into(t, () => draw.rect(0, 0, 1, 1, "#fff"));
+        draw.sprite(t, 4, 4);
+        draw.end();
+        draw.disposeTarget(t);
+        // Every framebuffer and target texture made for it is deleted, with nothing left behind.
+        const fbos = created.filter((o) => o.kind === "Framebuffer");
+        const targetTextures = created.filter((o) => o.kind === "Texture").slice(1); // skip the white texture
+        expect(fbos.every((o) => o.deleted)).toBe(true);
+        expect(targetTextures.every((o) => o.deleted)).toBe(true);
+      }
+      // Disposing an unknown or already-disposed target is a no-op, not an error.
+      expect(() => draw.disposeTarget(t)).not.toThrow();
+      expect(() => draw.disposeTarget(draw.createTarget(4, 4))).not.toThrow();
+      // Recreate once more and confirm the live texture is the one actually bound, then dispose the backend.
+      calls.length = 0;
+      draw.begin("#000", 100, 50, 1);
+      draw.sprite(t, 4, 4);
+      draw.end();
+      const liveTex = created.filter((o) => o.kind === "Texture").at(-1)!;
+      expect(liveTex.deleted).toBe(false);
+      expect(calls.findLast((c) => c.name === "bindTexture")?.args[1]).toBe(liveTex);
+      draw.dispose();
+      expect(created.filter((o) => !o.deleted)).toEqual([]);
+    });
+
+    it("deletes every GPU object, including target textures and framebuffers, on dispose", () => {
+      const { gl, created } = fakeGL();
+      const draw = new Draw(new WebGL2Backend(gl), false);
+      const a = draw.createTarget(8, 8);
+      const b = draw.createTarget(16, 16);
+      draw.begin("#000", 100, 50, 1);
+      draw.into(a, () => draw.rect(0, 0, 2, 2, "#fff"));
+      draw.into(b, () => draw.rect(0, 0, 2, 2, "#fff"));
+      draw.sprite(a, 1, 1);
+      draw.sprite(b, 2, 2);
+      draw.end();
+      const kinds = new Set(created.map((o) => o.kind));
+      expect(kinds.has("Framebuffer")).toBe(true);
+      draw.dispose();
+      expect(created.filter((o) => !o.deleted)).toEqual([]);
+    });
+
+    it("rebuilds a target sampled through a recorded layer after context loss and after disposeTarget", () => {
+      const { gl, created, fire, calls } = fakeGL();
+      const backend = new WebGL2Backend(gl);
+      const draw = new Draw(backend, false);
+      const t = draw.createTarget(8, 8);
+      // A layer that samples the target as one of its images.
+      const layer = draw.record((d) => d.sprite(t, 0, 0));
+      draw.begin("#000", 100, 50, 1);
+      draw.into(t, () => draw.rect(0, 0, 2, 2, "#fff"));
+      draw.replay(layer);
+      draw.end();
+      const beforeLoss = created.filter((o) => o.kind === "Texture").length;
+      fire("webglcontextlost");
+      fire("webglcontextrestored");
+      calls.length = 0;
+      // Replay resolves each source through texture()/targetStore(), so the lost target is rebuilt here too.
+      draw.begin("#000", 100, 50, 1);
+      expect(() => draw.replay(layer)).not.toThrow();
+      draw.end();
+      expect(calls.filter((c) => c.name === "createTexture").length).toBeGreaterThanOrEqual(1);
+      expect(created.filter((o) => o.kind === "Texture").length).toBeGreaterThan(beforeLoss);
+      const rebuilt = created.filter((o) => o.kind === "Texture").at(-1)!;
+      expect(rebuilt.deleted).toBe(false);
+      // disposeTarget frees it, and the next replay rebuilds rather than sampling the deleted texture.
+      draw.disposeTarget(t);
+      expect(rebuilt.deleted).toBe(true);
+      calls.length = 0;
+      draw.begin("#000", 100, 50, 1);
+      expect(() => draw.replay(layer)).not.toThrow();
+      draw.end();
+      expect(calls.filter((c) => c.name === "createTexture")).toHaveLength(1);
+      const finalTex = created.filter((o) => o.kind === "Texture").at(-1)!;
+      expect(finalTex.deleted).toBe(false);
+      // The texture actually bound for the replay is the rebuilt one, not the deleted handle.
+      expect(calls.findLast((c) => c.name === "bindTexture")?.args[1]).toBe(finalTex);
+      backend.dispose();
+    });
   });
 });
