@@ -10,14 +10,138 @@ import { sampleSpline } from './splines.js';
 import { hatchPath, hatchBox, hatchFamilies, forEachPatternPiece } from './hatch.js';
 import { ensureSplineGeometry } from './extra-entities.js';
 
+// Cache de imagens raster em duas camadas:
+// - imageSources: uma única Image decodificada por endereço; pedir o mesmo endereço de novo
+//   reaproveita a mesma Image (nunca refaz o download);
+// - imageCache: uma variante de exibição por (tema, cor de exibição, endereço). O tema e a cor
+//   entram na chave porque a variante pertence à paleta em que foi preparada: trocar de tema
+//   sem descartar as variantes antigas reutilizaria o bitmap da paleta anterior.
+const imageSources = new Map();
 const imageCache = new Map();
-function loadImage(src, onReady) {
-    if (imageCache.has(src)) return imageCache.get(src);
+const imageCacheSeparator = '\u0000';
+// Teto de variantes: uma por (tema, cor, endereço). O acesso mais recente vence, então
+// trocar de cor repetidamente não faz o mapa crescer sem limite.
+const IMAGE_CACHE_LIMIT = 64;
+let imageCacheClock = 0;
+
+function normalizedImageColor(color) {
+    return color ? String(color).toLowerCase() : '';
+}
+
+function imageCacheKey(theme, color, src) {
+    return `${theme}${imageCacheSeparator}${normalizedImageColor(color)}${imageCacheSeparator}${src}`;
+}
+
+// Descarta as variantes que não pertencem ao tema atual: o próximo quadro as busca de novo
+// com a cor de exibição vigente. A Image compartilhada por endereço permanece no lugar.
+function purgeImageCache(themeName) {
+    for (const key of [...imageCache.keys()]) {
+        const entry = imageCache.get(key);
+        if (entry?.theme === themeName) continue;
+        imageCache.delete(key);
+        entry?.raw?.entries?.delete(entry);
+    }
+}
+
+export function clearImageCache() {
+    for (const entry of imageCache.values()) entry.raw?.entries?.delete(entry);
+    imageCache.clear();
+    imageSources.clear();
+}
+
+export function imageCacheSize() {
+    return imageCache.size;
+}
+
+export function imageCacheKeys() {
+    return [...imageCache.keys()];
+}
+
+function prepareImageEntry(entry) {
+    const record = entry.raw;
+    if (!record?.loaded) return false;
+    entry.width = record.width;
+    entry.height = record.height;
+    entry.ready = record.width > 0 && record.height > 0;
+    if (entry.ready) entry.image = record.img;
+    return entry.ready;
+}
+
+function evictImageVariants() {
+    if (imageCache.size <= IMAGE_CACHE_LIMIT) return;
+    const oldest = [...imageCache.entries()].sort((a, b) => a[1].used - b[1].used).slice(0, imageCache.size - IMAGE_CACHE_LIMIT);
+    for (const [key, entry] of oldest) {
+        entry.raw?.entries?.delete(entry);
+        imageCache.delete(key);
+    }
+}
+
+function rawImageFor(src) {
+    let record = imageSources.get(src);
+    if (record) return record;
     const img = new Image();
-    img.onload = () => onReady?.();
+    record = { img, loaded: false, settled: false, width: 0, height: 0, entries: new Set() };
+    const settle = () => {
+        if (record.settled) return;
+        record.settled = true;
+        record.width = img.naturalWidth || img.width || 0;
+        record.height = img.naturalHeight || img.height || 0;
+        record.loaded = record.width > 0 && record.height > 0;
+        const entries = [...record.entries];
+        record.entries.clear();
+        for (const entry of entries) {
+            prepareImageEntry(entry);
+            // O redraw depois da carga continua valendo para cada variante pendente (e para
+            // cada renderer que pediu o mesmo endereço enquanto ele carregava).
+            const callbacks = [...entry.readyCallbacks];
+            entry.readyCallbacks.clear();
+            callbacks.forEach((callback) => callback());
+        }
+    };
+    img.onload = settle;
+    img.onerror = () => {
+        record.settled = true;
+        record.entries.clear();
+    };
+    // Registra antes de atribuir o src: uma imagem já em cache do navegador pode completar
+    // de forma síncrona (e reentrante) durante a atribuição.
+    imageSources.set(src, record);
     img.src = src;
-    imageCache.set(src, img);
-    return img;
+    if (img.complete && img.naturalWidth > 0) settle();
+    return record;
+}
+
+// Devolve o registro de exibição do par (tema, cor, endereço), criando-o uma única vez.
+function loadImage(src, { theme = THEMES.dark.name, color = '', onReady } = {}) {
+    const record = rawImageFor(src);
+    const key = imageCacheKey(theme, color, src);
+    let entry = imageCache.get(key);
+    if (!entry) {
+        entry = {
+            key,
+            src,
+            theme,
+            color: normalizedImageColor(color),
+            raw: record,
+            image: null,
+            ready: false,
+            width: 0,
+            height: 0,
+            readyCallbacks: new Set(),
+            used: 0,
+        };
+        entry.used = ++imageCacheClock;
+        imageCache.set(key, entry);
+        evictImageVariants();
+    } else {
+        entry.used = ++imageCacheClock;
+    }
+    if (!entry.ready && record.loaded) prepareImageEntry(entry);
+    if (!entry.ready && onReady) {
+        entry.readyCallbacks.add(onReady);
+        record.entries.add(entry);
+    }
+    return entry;
 }
 import { entityCurves, polylineCurves, entityBox, boxesIntersect, polar, curveEndpoints, curveMidpoint, curveQuadrants, pointInBox } from './geometry.js';
 import { getEntityGrips, gripsVisible } from './grips.js';
@@ -26,6 +150,127 @@ import { dashClipFor, pathDashedArc, pathDashedSegment, strokeDashedEllipse, str
 import { WebGL2CadSurface } from './renderer-webgl.js';
 
 export { WebGL2CadSurface };
+
+// Chave da vista atual: qualquer zoom, pan ou redimensionamento invalida os caminhos em tela.
+// Os valores vão como estão (não arredondados) para que duas vistas "iguais" sejam exatamente
+// o mesmo estado do viewport, e só então o cache do quadro anterior é reaproveitado. O padrão
+// da hachura entra junto porque a mesma entidade pode ser editada no lugar (escala, ângulo).
+function viewportSignature(viewport) {
+    return `${viewport.scale}|${viewport.originX ?? 0}|${viewport.originY ?? 0}|${viewport.width}|${viewport.height}`;
+}
+
+function hatchViewKey(entity, viewport, box) {
+    // Impressão digital barata: vista + parâmetros do padrão + laços (quantidade, primeiro
+    // vértice) + envelope. Mover, redimensionar, girar ou trocar o padrão no lugar muda a
+    // chave; só repetir a mesma entidade na mesma vista reaproveita o caminho.
+    const loops = entity.loops ?? [];
+    const first = loops[0]?.vertices?.[0] ?? {};
+    const vertices = loops.reduce((n, loop) => n + (loop.vertices?.length ?? 0), 0);
+    return [
+        viewportSignature(viewport),
+        entity.pattern ?? '',
+        entity.angle ?? 0,
+        entity.scale ?? 1,
+        entity.definition ? entity.definition.length : '',
+        loops.length,
+        vertices,
+        first.x ?? 0,
+        first.y ?? 0,
+        box.minX,
+        box.minY,
+        box.maxX,
+        box.maxY,
+    ].join('|');
+}
+
+const hatchCaches = new WeakMap();
+function hatchCacheFor(renderer) {
+    let cache = hatchCaches.get(renderer);
+    if (!cache) {
+        // Guarda só a última vista de cada entidade (fraco na entidade: commits trocam as
+        // entidades e as antigas podem ser coletadas), então nunca há acúmulo de quadros.
+        cache = new WeakMap();
+        hatchCaches.set(renderer, cache);
+    }
+    return cache;
+}
+
+// Recorta o trecho [t0, t1] da reta p0 + dir·t à caixa visível. Sem isso, cada reta vai até a
+// projeção dos cantos da caixa e gera traços fora da tela (que o clip do canvas descartaria).
+function clipPieceToArea(p0, dir, t0, t1, area) {
+    let lo = t0;
+    let hi = t1;
+    for (const [origin, delta, min, max] of [
+        [p0.x, dir.x, area.minX, area.maxX],
+        [p0.y, dir.y, area.minY, area.maxY],
+    ]) {
+        if (!Number.isFinite(origin + delta * lo) || !Number.isFinite(origin + delta * hi)) return null;
+        if (Math.abs(delta) < 1e-12) {
+            if (origin < min || origin > max) return null;
+            continue;
+        }
+        const u = (min - origin) / delta;
+        const v = (max - origin) / delta;
+        lo = Math.max(lo, Math.min(u, v));
+        hi = Math.min(hi, Math.max(u, v));
+        if (!(hi >= lo)) return null;
+    }
+    return [lo, hi];
+}
+
+// Caminho do contorno, dos traços e dos pontos do padrão na vista informada. O modo decide o
+// desenho: sólido (sem famílias), mancha (espaçamento abaixo do limiar de 1,5 px, orçamento
+// estourado ou nada visível) ou linhas (padrão legível). A área é recortada pela parte visível
+// da hachura e cada trecho é recortado nela, então nada fora da tela chega ao caminho.
+function buildHatchEntry(entity, viewport, box, families, viewKey) {
+    const path = new Path2D();
+    hatchPath(entity, (p) => viewport.worldToScreen(p), path);
+    const entry = { view: viewKey, path, mode: 'solid', lines: null, dots: null };
+    if (families.length === 0) return entry;
+    const spacingPx = Math.min(...families.map((f) => Math.abs(f.dy))) * viewport.scale;
+    if (!(spacingPx >= 1.5)) {
+        entry.mode = 'smudge';
+        return entry;
+    }
+    const visible = viewport.visibleBox?.() ?? box;
+    const area = {
+        minX: Math.max(box.minX, visible.minX),
+        minY: Math.max(box.minY, visible.minY),
+        maxX: Math.min(box.maxX, visible.maxX),
+        maxY: Math.min(box.maxY, visible.maxY),
+    };
+    if (!(area.maxX > area.minX && area.maxY > area.minY)) {
+        // Hachura inteira fora da tela: não gera nenhum trecho de padrão.
+        entry.mode = 'none';
+        return entry;
+    }
+    const lines = new Path2D();
+    const dots = new Path2D();
+    const at = (p0, dir, t) => viewport.worldToScreen({ x: p0.x + dir.x * t, y: p0.y + dir.y * t });
+    const complete = forEachPatternPiece(families, area, (kind, f, p0, dir, t0, t1) => {
+        if (kind === 'dot') {
+            if (clipPieceToArea(p0, dir, t0, t0, area)) {
+                const a = at(p0, dir, t0);
+                dots.rect(a.x - 0.75, a.y - 0.75, 1.5, 1.5);
+            }
+            return;
+        }
+        const clipped = clipPieceToArea(p0, dir, t0, t1, area);
+        if (!clipped) return;
+        const a = at(p0, dir, clipped[0]);
+        const b = at(p0, dir, clipped[1]);
+        lines.moveTo(a.x, a.y);
+        lines.lineTo(b.x, b.y);
+    }, { maxPieces: 60000 });
+    if (!complete) {
+        entry.mode = 'smudge';
+        return entry;
+    }
+    entry.mode = 'lines';
+    entry.lines = lines;
+    entry.dots = dots;
+    return entry;
+}
 
 // Posição de cada entidade na lista do documento; a lista muda a cada commit, então o cache segue o array.
 const drawOrderRanks = new WeakMap();
@@ -152,7 +397,12 @@ export class Renderer {
     }
 
     setTheme(name) {
-        this.theme = THEMES[name] ?? THEMES.dark;
+        const next = THEMES[name] ?? THEMES.dark;
+        const changed = this.theme?.name !== next.name;
+        this.theme = next;
+        // As variantes da paleta antiga não servem mais: descarta para o próximo quadro
+        // buscar a imagem de novo com a cor de exibição do tema novo.
+        if (changed) purgeImageCache(next.name);
     }
 
     // Ajusta cores de entidade ao fundo (ACI 7 é "cor do primeiro plano" nos CADs).
@@ -700,7 +950,16 @@ export class Renderer {
 
     drawImage(entity, style) {
         const { ctx, viewport } = this;
-        const img = loadImage(entity.src, () => { this.needsRedraw = true; this.onImageReady?.(); });
+        // Um único retorno de carga por renderer: pedir o mesmo endereço em vários quadros
+        // não empilha callbacks de redraw no registro pendente.
+        this.imageReadyCallback ??= () => { this.needsRedraw = true; this.onImageReady?.(); };
+        // A variante depende do tema/da cor de exibição vigente: trocar o tema revalida a chave.
+        const entry = loadImage(entity.src, {
+            theme: this.theme?.name ?? THEMES.dark.name,
+            color: style.color,
+            onReady: this.imageReadyCallback,
+        });
+        const img = entry.image;
         const corners = imageCorners(entity);
         const p0 = viewport.worldToScreen(corners[3]); // canto superior esquerdo em tela
         const w = entity.width * viewport.scale;
@@ -709,7 +968,7 @@ export class Renderer {
         ctx.translate(p0.x, p0.y);
         ctx.rotate(-((entity.rotation ?? 0) * Math.PI) / 180);
         ctx.globalAlpha = (style.alpha ?? 1) * (entity.opacity ?? 1);
-        if (img.complete && img.naturalWidth > 0) {
+        if (img && entry.ready) {
             if (entity.mirrored) {
                 ctx.translate(w, 0);
                 ctx.scale(-1, 1);
@@ -718,8 +977,8 @@ export class Renderer {
             if (c) {
                 // Espelhada, a faixa visível [u0,u1] vem das colunas [1-u1, 1-u0] da imagem.
                 const su = entity.mirrored ? 1 - c.u1 : c.u0;
-                const nw = img.naturalWidth;
-                const nh = img.naturalHeight;
+                const nw = entry.width;
+                const nh = entry.height;
                 ctx.drawImage(img, su * nw, (1 - c.v1) * nh, (c.u1 - c.u0) * nw, (c.v1 - c.v0) * nh, su * w, (1 - c.v1) * h, (c.u1 - c.u0) * w, (c.v1 - c.v0) * h);
             } else {
                 ctx.drawImage(img, 0, 0, w, h);
@@ -756,42 +1015,35 @@ export class Renderer {
         const bottom = Math.min(viewport.height, Math.max(a.y, b.y));
         if (right <= left || bottom <= top || (right - left < 1.5 && bottom - top < 1.5)) return;
 
-        const path = new Path2D();
-        hatchPath(entity, (p) => viewport.worldToScreen(p), path);
         const families = hatchFamilies(entity);
+        // O caminho em tela só vale para a vista que o gerou: zoom ou pan mudam a chave e o
+        // quadro seguinte reconstrói. Fica um único par de Path2D por entidade (WeakMap),
+        // então zoom contínuo não acumula caminhos nem trechos antigos.
+        const viewKey = hatchViewKey(entity, viewport, box);
+        const cache = hatchCacheFor(this);
+        let entry = cache.get(entity);
+        if (!entry || entry.view !== viewKey) {
+            entry = buildHatchEntry(entity, viewport, box, families, viewKey);
+            cache.set(entity, entry);
+        }
+        const path = entry.path;
         ctx.save();
-        const smudge = () => {
+        if (entry.mode === 'solid') {
+            ctx.globalAlpha = (style.alpha ?? 1) * (entity.opacity ?? 0.35);
+            ctx.fill(path, 'evenodd');
+        } else if (entry.mode === 'none') {
+            // Nada visível: não desenha nem os traços do padrão.
+        } else if (entry.mode === 'smudge') {
             // Padrão mais fino que a tela consegue mostrar: mancha translúcida em vez de milhares de traços.
             ctx.globalAlpha = (style.alpha ?? 1) * 0.25;
             ctx.fill(path, 'evenodd');
-        };
-        if (families.length === 0) {
-            ctx.globalAlpha = (style.alpha ?? 1) * (entity.opacity ?? 0.35);
-            ctx.fill(path, 'evenodd');
-        } else if (!(Math.min(...families.map((f) => Math.abs(f.dy))) * viewport.scale >= 1.5)) {
-            smudge();
         } else {
             ctx.clip(path, 'evenodd');
-            const visible = viewport.visibleBox?.() ?? box;
-            const area = { minX: Math.max(box.minX, visible.minX), minY: Math.max(box.minY, visible.minY), maxX: Math.min(box.maxX, visible.maxX), maxY: Math.min(box.maxY, visible.maxY) };
-            const lines = new Path2D();
-            const dots = new Path2D();
-            const at = (p0, dir, t) => viewport.worldToScreen({ x: p0.x + dir.x * t, y: p0.y + dir.y * t });
-            const complete = forEachPatternPiece(families, area, (kind, f, p0, dir, t0, t1) => {
-                const a = at(p0, dir, t0);
-                if (kind === 'dot') { dots.rect(a.x - 0.75, a.y - 0.75, 1.5, 1.5); return; }
-                const b = at(p0, dir, t1);
-                lines.moveTo(a.x, a.y);
-                lines.lineTo(b.x, b.y);
-            }, { maxPieces: 60000 });
-            if (!complete) smudge();
-            else {
-                ctx.lineWidth = Math.max(0.8, (style.width ?? 1) * 0.7);
-                ctx.setLineDash([]);
-                ctx.stroke(lines);
-                ctx.fillStyle = ctx.strokeStyle;
-                ctx.fill(dots);
-            }
+            ctx.lineWidth = Math.max(0.8, (style.width ?? 1) * 0.7);
+            ctx.setLineDash([]);
+            ctx.stroke(entry.lines);
+            ctx.fillStyle = ctx.strokeStyle;
+            ctx.fill(entry.dots);
         }
         ctx.restore();
         if (style.dashed) {
