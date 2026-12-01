@@ -28,6 +28,8 @@ export class Compositor {
   private layerOrder: LayerName[] = []
   // 每层的脏矩形（null 表示全层脏）
   private dirtyRects = new Map<LayerName, DirtyRect | null>()
+  // 显式注销过的层：getContext/clearLayer 不得隐式重建，只有显式 registerLayer 才能恢复
+  private unregistered = new Set<LayerName>()
   private width: number
   private height: number
   private dpr: number
@@ -64,10 +66,12 @@ export class Compositor {
   }
 
   registerLayer(name: LayerName, index?: number): void {
+    this.unregistered.delete(name)
     if (this.layers.has(name)) return
     const off = this._createLayerCanvas()
     this.layers.set(name, off)
     if (index === undefined || index < 0 || index >= this.layerOrder.length) {
+      // 未指定或越界（含负值）时追加到末尾
       this.layerOrder.push(name)
     } else {
       this.layerOrder.splice(index, 0, name)
@@ -76,9 +80,10 @@ export class Compositor {
   }
 
   unregisterLayer(name: LayerName): void {
-    this.layers.delete(name)
+    const existed = this.layers.delete(name)
     this.dirtyRects.delete(name)
     this.layerOrder = this.layerOrder.filter(layer => layer !== name)
+    if (existed) this.unregistered.add(name)
   }
 
   getLayerOrder(): LayerName[] {
@@ -86,18 +91,26 @@ export class Compositor {
   }
 
   getContext(layer: LayerName): PaintContext {
-    if (!this.layers.has(layer)) this.registerLayer(layer)
+    if (!this.layers.has(layer)) {
+      if (this.unregistered.has(layer)) {
+        // 已显式注销：不隐式重建，返回不进入合成流程的离屏上下文
+        return new PaintContext(this._getLayerContext(this._createLayerCanvas()))
+      }
+      this.registerLayer(layer)
+    }
     const off = this.layers.get(layer)!
     return new PaintContext(this._getLayerContext(off))
   }
 
   // 标记整层脏
   markDirty(layer: LayerName): void {
+    if (!this.layers.has(layer)) return
     this.dirtyRects.set(layer, null)
   }
 
   // 标记局部脏矩形
   markDirtyRect(layer: LayerName, rect: DirtyRect): void {
+    if (!this.layers.has(layer)) return
     rect = this.getPaintRect(rect)
     if (rect.width <= 0 || rect.height <= 0) return
     const existing = this.dirtyRects.get(layer)
@@ -126,7 +139,10 @@ export class Compositor {
 
   // 清除指定层（全层或脏矩形区域）
   clearLayer(layer: LayerName, rect?: DirtyRect): void {
-    if (!this.layers.has(layer)) this.registerLayer(layer)
+    if (!this.layers.has(layer)) {
+      if (this.unregistered.has(layer)) return  // 注销层不得隐式复活
+      this.registerLayer(layer)
+    }
     const off = this.layers.get(layer)!
     const ctx = this._getLayerContext(off)
     if (rect) {
