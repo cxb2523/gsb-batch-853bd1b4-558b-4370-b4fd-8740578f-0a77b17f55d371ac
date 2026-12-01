@@ -17,7 +17,9 @@ Scene paths in `project.json` are file paths, not URLs: write `scene #2.html` as
 
 Temporary files go to the system temp folder and are removed afterwards. The output is written as `.part` and renamed at the end.
 
-Cancelling an export closes its Chrome even while a scene is loading or waiting for `window.ready`, and the cancel request answers once the render has stopped, so a new export can start straight after.
+Cancelling an export (`AbortSignal` as `signal`, or the viewer's Cancel button) stops the render wherever it is and leaves nothing behind: the pages of this render and its Chrome processes are closed, any ffmpeg it started is killed, and its temp folder and `.part` file are removed. The output file only appears once it is complete. The render rejects with the signal's reason (an `AbortError` when none was given), also when a page or ffmpeg fails while the cancel is on its way, so a cancel never comes back as some other error. A cancel that arrives while several workers are opening closes both the ones that opened and the ones still loading; if a worker fails to open instead, the ones that did open are closed and that failure is the one reported.
+
+Cancelling a project render closes its Chrome even while a scene is loading or waiting for `window.ready`, and the cancel request answers once the render has stopped, so a new export can start straight after.
 
 The code is plain JavaScript ESM with JSDoc and no TypeScript. Half of it runs inside Chrome and is served straight from disk, so TypeScript would mean two languages or a build step. CDP uses Node's built-in `WebSocket`.
 

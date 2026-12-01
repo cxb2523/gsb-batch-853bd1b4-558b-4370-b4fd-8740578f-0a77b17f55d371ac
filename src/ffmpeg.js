@@ -4,13 +4,22 @@ import { spawn } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+const aborted = signal => signal?.reason ?? new DOMException('This operation was aborted', 'AbortError');
+
+// A killed process reports 'error' before it is gone. Both run() and spawnProres() settle on 'close' instead when the
+// signal aborted, so the caller only cleans up temp files and .part after the process has really exited and let go of them.
 export function run(cmd, args, signal) {   // signal: an AbortSignal that kills the process
   return new Promise((ok, no) => {
     const p = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'], signal });
-    let out = '', err = '';
+    let out = '', err = '', settled = false;
+    const settle = (fn, value) => { if (!settled) { settled = true; fn(value); } };
     p.stdout.on('data', d => out += d); p.stderr.on('data', d => err += d);
-    p.on('error', e => no(e.name === 'AbortError' ? signal.reason : new Error(`${cmd} could not start: ${e.message}`)));
-    p.on('close', code => code === 0 ? ok(out) : no(new Error(`${cmd} exited with ${code}: ${err.trim().split('\n').slice(-6).join('\n')}`)));
+    p.on('error', e => {
+      if (e.name === 'AbortError') return;   // reported below, once the process has closed
+      settle(no, new Error(`${cmd} could not start: ${e.message}`));
+    });
+    p.on('close', code => code === 0 && !signal?.aborted ? settle(ok, out)   // a clean exit stays clean, even if a cancel raced it
+      : signal?.aborted ? settle(no, aborted(signal)) : settle(no, new Error(`${cmd} exited with ${code}: ${err.trim().split('\n').slice(-6).join('\n')}`)));
   });
 }
 
@@ -24,18 +33,29 @@ export function spawnProres({ width, height, fps, out, signal }) {
     '-f', 'mov', out,
   ];
   const p = spawn('ffmpeg', args, { stdio: ['pipe', 'ignore', 'pipe'], signal });
-  let err = '';
+  let err = '', reason;
   p.stderr.on('data', d => err += d);
   p.stdin.on('error', () => {});   // handled by close/exit below
   const done = new Promise((ok, no) => {
-    p.on('error', e => no(e.name === 'AbortError' ? signal.reason : new Error(`ffmpeg could not start: ${e.message}`)));
-    p.on('close', code => code === 0 ? ok() : no(new Error(`ffmpeg exited with ${code}: ${err.trim().split('\n').slice(-6).join('\n')}`)));
+    p.on('error', e => {
+      if (e.name !== 'AbortError') no(new Error(`ffmpeg could not start: ${e.message}`));
+      else reason ??= signal?.reason;   // reported on close, once ffmpeg has exited
+    });
+    p.on('close', code => {
+      const why = reason ?? (signal?.aborted ? aborted(signal) : null);
+      if (why) no(why); else if (code === 0) ok(); else no(new Error(`ffmpeg exited with ${code}: ${err.trim().split('\n').slice(-6).join('\n')}`));
+    });
   });
   return {
     stdin: p.stdin,
     path: out,
     finish: () => { if (!p.stdin.writableEnded) p.stdin.end(); return done; },
-    abort: () => { try { p.kill(); } catch {} return done.catch(() => {}); },
+    // Stops ffmpeg and reports it as aborted, but only if it has not already finished: a clean exit stays clean, so a
+    // cancel that raced the last frame still fails the render rather than passing a kill off as success.
+    abort: () => {
+      if (p.exitCode === null && p.signalCode === null) { reason ??= aborted(signal); try { p.kill(); } catch {} }
+      return done.catch(() => {});
+    },
   };
 }
 

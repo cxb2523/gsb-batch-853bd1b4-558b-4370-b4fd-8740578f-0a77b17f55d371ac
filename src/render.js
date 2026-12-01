@@ -31,15 +31,41 @@ function locate(o) {
   return { root, url: rel.split(sep).map(encodeURIComponent).join('/') };
 }
 
+// The error a cancelled render rejects with: the signal's reason when it is an Error (so project.js's own reason
+// survives the layers of it), else an AbortError. Whatever a closed page or a killed ffmpeg threw along the way is
+// replaced by this, so a cancel never looks like some other failure that happened at the same time.
+const aborted = signal => signal?.reason instanceof Error ? signal.reason : new DOMException('The render was aborted', 'AbortError');
+
+const closeTarget = (chrome, targetId) => chrome.send('Target.closeTarget', { targetId }).catch(() => {});
+
+// Waits for p, but a cancel rejects at once with the abort error: a page closed in the middle of an encode does not
+// always answer the evaluation it was running, and the render must not wait for it. Whatever p settles to later is dropped.
+function raceAbort(signal, p) {
+  if (!signal) return p;
+  p.catch(() => {});
+  if (signal.aborted) return Promise.reject(aborted(signal));
+  return new Promise((ok, no) => {
+    const on = () => no(aborted(signal));
+    signal.addEventListener('abort', on, { once: true });
+    p.then(v => { signal.removeEventListener('abort', on); ok(v); }, e => { signal.removeEventListener('abort', on); no(e); });
+  });
+}
+
 async function openPage({ server, chromePath, browser, url, scale, query, signal }) {
   signal?.throwIfAborted();
   const owned = !browser, chrome = browser || await launchChrome({ chromePath });
-  let page;
-  const stop = () => { void (owned ? chrome.close() : page?.close()); };
+  let page, closing = null, target;
+  // stop() runs on abort, possibly while the tab is being opened: an owned Chrome closes whole, a borrowed one loses
+  // its tab, and a tab this call is still creating is closed rather than left open. closing holds that close, so the
+  // caller can await it before cleaning up.
+  const stop = () => {
+    closing ??= (owned ? chrome.close() : page ? page.close() : target ? closeTarget(chrome, target) : Promise.resolve());
+  };
   signal?.addEventListener('abort', stop);
   try {
     signal?.throwIfAborted();
-    page = await attachPage(chrome, { create: !owned });
+    page = await attachPage(chrome, { create: !owned, onTarget: id => { target = id; if (closing) closeTarget(chrome, id); } });
+    if (closing) throw aborted(signal);   // the abort listener closed this Chrome, or with it the tab
     await page.navigate(`${server.origin}/${url}?t=0&scale=${scale}${query ? '&' + query : ''}`);
     // Wait for the contract. Give up 8 s after the document has finished loading (or 5 s after a script error).
     const t0 = Date.now(); let loadedAt = 0;
@@ -54,20 +80,26 @@ async function openPage({ server, chromePath, browser, url, scale, query, signal
     }
     // ready has no time limit (a heavy page can take long), but a page whose ready never resolves should not wait in silence
     const waiting = setTimeout(() => console.warn(`Still waiting for window.ready after 30 s (${url}).${page.errors.length ? ` Page errors: ${page.errors.slice(0, 3).join(' | ')}` : ''}`), 30000);
-    try { await page.evaluate('Promise.resolve(window.ready).then(() => true)'); } finally { clearTimeout(waiting); }
-    await page.evaluate(RUNTIME);
+    try { await raceAbort(signal, page.evaluate('Promise.resolve(window.ready).then(() => true)')); } finally { clearTimeout(waiting); }
+    await raceAbort(signal, page.evaluate(RUNTIME));
     return { ...page, chrome, owned };
-  } catch (e) { await (owned ? chrome.close() : page?.close()); signal?.throwIfAborted(); throw e; }
-  finally { signal?.removeEventListener('abort', stop); }
+  } catch (e) {
+    await Promise.all([closing, owned ? chrome.close() : page?.close()]);   // both are the same close when stop() ran
+    signal?.throwIfAborted(); throw e;
+  } finally { signal?.removeEventListener('abort', stop); }
 }
 
 const closePage = p => p.owned ? p.chrome.close() : p.close();
 
 async function openPages(count, args) {
+  // All the pages finish opening before openPages answers, also on a cancel, so whoever called it owns (and closes) every
+  // page it is handed. A worker that fails still lets the others finish, and they are closed before the failure is thrown.
   const settled = await Promise.allSettled(Array.from({ length: count }, () => openPage(args)));
+  const opened = settled.filter(s => s.status === 'fulfilled').map(s => s.value);
+  if (args.signal?.aborted) { await Promise.all(opened.map(closePage)); throw aborted(args.signal); }
   const failed = settled.find(s => s.status === 'rejected');
-  if (failed) { await Promise.all(settled.filter(s => s.status === 'fulfilled').map(s => closePage(s.value))); throw failed.reason; }
-  return settled.map(s => s.value);
+  if (failed) { await Promise.all(opened.map(closePage)); throw failed.reason; }
+  return opened;
 }
 
 // A page's info (size, TOTAL, EVENTS) without rendering it: for a project, the lengths of its scenes. o as for
@@ -88,32 +120,48 @@ export async function renderVideo(o) {
   const log = o.log || console.log, fps = o.fps ?? 24, scale = o.scale ?? 2, workers = Math.max(1, o.workers ?? 1), started = Date.now();
   const { root, url } = locate(o), out = resolve(o.out), part = out + '.part';   // written here first, renamed when complete
   if (o.codec === 'prores4444' && !out.toLowerCase().endsWith('.mov')) throw new Error(`--codec prores4444 writes a .mov file, not ${out}`);
-  const ownServer = !o.server, server = o.server || await startServer({ root }), tmp = mkdtempSync(join(tmpdir(), 'motlab-render-'));
-  let pages = [];
-  // o.signal (an AbortSignal) stops the render: closing Chrome (or its tab) rejects whatever the render is waiting on.
-  const stop = () => pages.forEach(p => void closePage(p));
-  o.signal?.addEventListener('abort', stop);
+  // o.signal (an AbortSignal) stops the render. A cancel must leave nothing behind, whatever stage it lands in: no
+  // Chrome or ffmpeg process of this render, no page of it open, and no temp folder or half-written output.
+  const signal = o.signal;
+  let ownServer, server, tmp, pages = [], procs = [], renamed = false;
+  // stop() closes every page opened so far, and openPages() keeps adding the ones that finish later; closeOnce makes
+  // sure each page's Chrome is closed once, whether the abort listener or a catch got there first.
+  const closing = new Map(), closeOnce = p => closing.get(p) ?? (closing.set(p, closePage(p)), closing.get(p));
+  const stop = () => pages.forEach(p => void closeOnce(p));
+  // A cancel rejects with a single error and keeps it through every stage, so a page or ffmpeg that fails on its way
+  // out cannot replace it with an unrelated one. Once the output is renamed the render has finished: a cancel that
+  // late changes nothing, because the file is complete and a failure after that is a failure to report as it is.
+  const cancelled = e => signal?.aborted && !renamed ? aborted(signal) : e;
   try {
+    signal?.throwIfAborted();
+    server = o.server || (ownServer = await startServer({ root }));
+    tmp = mkdtempSync(join(tmpdir(), 'motlab-render-'));
+    signal?.addEventListener('abort', stop);
     const browser = workers === 1 ? o.browser : undefined;
-    pages = await openPages(workers, { server, chromePath: browser ? undefined : findChrome(o.chrome), browser, url, scale, query: o.query, signal: o.signal });
-    o.signal?.throwIfAborted();
-    const info = await readInfo(pages[0], log), { width, height } = info, prores = o.codec === 'prores4444';
+    pages = await openPages(workers, { server, chromePath: browser ? undefined : findChrome(o.chrome), browser, url, scale, query: o.query, signal });
+    signal?.throwIfAborted();
+    const info = await raceAbort(signal, readInfo(pages[0], log)), { width, height } = info, prores = o.codec === 'prores4444';
     if (!(info.total > 0)) throw new Error('window.TOTAL must be a positive number of seconds');
     if (!prores && (width % 2 || height % 2)) throw new Error(`canvas is ${width}x${height}; H.264 and HEVC need even dimensions`);
     // head and tail leave out frames at the start and the end, which a scene transition draws instead.
     const pageFrames = frameCount(info.total, fps), head = o.head || 0, tail = o.tail || 0, frames = pageFrames - head - tail;
     if (frames < 1) throw new Error(`the page has ${pageFrames} frames, too few for transitions of ${head} and ${tail} frames at its start and end`);
     const ranges = splitFrames(frames, workers).map(r => ({ start: r.start + head, end: r.end + head }));
-    for (const extra of pages.splice(ranges.length)) await closePage(extra);
+    // More workers than the frame count can fill: the spare pages are closed, and a cancel waits for those closes too.
+    for (const extra of pages.slice(ranges.length)) await closeOnce(extra);
+    pages.length = Math.min(pages.length, ranges.length);
+    signal?.throwIfAborted();
     log(`Page: ${width}x${height}, ${info.total} s, ${frames} frames at ${fps} fps${head || tail ? ` (frames ${head} to ${pageFrames - tail} of ${pageFrames})` : ''}${ranges.length > 1 ? `, ${ranges.length} Chrome processes` : ''}`);
     // The page's SCENE_START. A project passes a function, which learns this page's length and waits for the scenes before it.
     const sceneStart = typeof o.sceneStart === 'function' ? await o.sceneStart(pageFrames) : o.sceneStart || 0;
-    o.signal?.throwIfAborted();
+    signal?.throwIfAborted();
 
     const enc = prores
       ? { codec: 'prores4444', hw: false, source: 'ffmpeg' }
-      : await selectEncoder({ pages, machine: { chrome: pages[0].chrome.version, gpu: info.gpu.renderer }, width, height, fps,
-        mode: o.encoder || 'auto', codec: o.codec || 'auto', bitrate: o.bitrate, qp: o.qp, reprobe: o.reprobe, log });
+      // The probe runs in the pages too: a cancel closes them, and its evaluations may then never answer.
+      : await raceAbort(signal, selectEncoder({ pages, machine: { chrome: pages[0].chrome.version, gpu: info.gpu.renderer }, width, height, fps,
+        mode: o.encoder || 'auto', codec: o.codec || 'auto', bitrate: o.bitrate, qp: o.qp, reprobe: o.reprobe, log }));
+    signal?.throwIfAborted();
     log(prores ? 'Encoder: ProRes 4444, yuva444p10le + alpha (ffmpeg prores_ks)' : `Encoder: ${label(enc)}, ${rate(enc)}, ${enc.codecString} (${enc.source})`);
 
     const done = ranges.map(() => 0); let lastLine = 0;
@@ -127,21 +175,23 @@ export async function renderVideo(o) {
     let res;
     if (prores) {
       // Straight RGBA frames are read from the canvas and piped directly into ffmpeg prores_ks (no raw RGBA temp file).
-      const procs = ranges.map((_, i) => spawnProres({ width, height, fps, out: join(tmp, `prores-${i}.mov`), signal: o.signal }));
+      procs = ranges.map((_, i) => spawnProres({ width, height, fps, out: join(tmp, `prores-${i}.mov`), signal }));
       const sinks = procs.map(p => server.createPipeSink(p.stdin));
       const t0 = Date.now(); let stats;
       try {
-        stats = await Promise.all(ranges.map((r, i) => pages[i].evaluate(`window.__motlab.captureRange(${JSON.stringify({
-          ...r, sceneStart, overlays: o.overlays, videoAt: o.videoAt ?? sceneStart, scale, fps, base: server.base, sink: sinks[i].id })})`)));
-        await Promise.all(sinks.map(s => s.close()));
-        await Promise.all(procs.map(p => p.finish()));
+        stats = await raceAbort(signal, Promise.all(ranges.map((r, i) => pages[i].evaluate(`window.__motlab.captureRange(${JSON.stringify({
+          ...r, sceneStart, overlays: o.overlays, videoAt: o.videoAt ?? sceneStart, scale, fps, base: server.base, sink: sinks[i].id })})`))));
       } catch (e) {
         await Promise.all(sinks.map(s => s.close()));
-        await Promise.all(procs.map(p => p.abort()));
-        o.signal?.throwIfAborted(); throw e;
+        await Promise.all(procs.map(p => p.abort()));   // each settles once its ffmpeg has exited
+        throw cancelled(e);
       }
+      await Promise.all(sinks.map(s => s.close()));
+      signal?.throwIfAborted();
+      await raceAbort(signal, Promise.all(procs.map(p => p.finish())));
       const encodeMs = Date.now() - t0;
-      await finalize({ inputs: procs.map(p => p.path), codec: 'prores4444', fps, audio: o.audio && resolve(o.audio), out: part, duration: frames / fps, tmp, signal: o.signal, fullRange: false });
+      signal?.throwIfAborted();
+      await finalize({ inputs: procs.map(p => p.path), codec: 'prores4444', fps, audio: o.audio && resolve(o.audio), out: part, duration: frames / fps, tmp, signal, fullRange: false });
       res = { mux: 'prores', encodeMs, stats, fullRange: false };
     } else {
       const ext = enc.codec === 'hevc' ? 'h265' : 'h264';
@@ -150,38 +200,47 @@ export async function renderVideo(o) {
       // into the bitstream, parallel parts are joined and audio is added.
       const attempt = async mux => {
         const jobs = [];
-        for (let i = 0; i < ranges.length; i++) jobs.push(await server.createSink(join(tmp, `${mux}-${i}.${mux === 'raw' ? ext : 'mp4'}`)));
-        const t0 = Date.now(); let stats;
         try {
-          stats = await Promise.all(ranges.map((r, i) => pages[i].evaluate(`window.__motlab.encodeRange(${JSON.stringify({
-            ...r, sceneStart, overlays: o.overlays, videoAt: o.videoAt ?? sceneStart, scale, fps, codec: enc.codec, codecString: enc.codecString, hw: enc.hw, rc: enc.rc, qp: enc.qp, bitrate: enc.bitrate, mux, base: server.base, sink: jobs[i].id,
-            keyInterval: Math.max(1, Math.round(fps * 2)) })})`)));
-        } catch (e) { o.signal?.throwIfAborted(); throw e; } finally { await Promise.all(jobs.map(j => j.close())); }
-        const encodeMs = Date.now() - t0;
-        let inputs = jobs.map(j => j.path);
-        if (mux === 'raw' && inputs.length > 1) {   // Annex B streams join by plain concatenation
-          const all = join(tmp, `all.${ext}`), w = createWriteStream(all);
-          for (const p of inputs) await pipeline(createReadStream(p), w, { end: false });
-          await new Promise(r => w.end(r)); inputs = [all];
-        }
-        const fullRange = stats[0].fullRange;
-        if (stats.some(s => s.fullRange !== fullRange)) throw new Error('the workers encoded different colour ranges');
-        await finalize({ inputs, raw: mux === 'raw', codec: enc.codec, fps, audio: o.audio && resolve(o.audio), out: part, duration: frames / fps, tmp, signal: o.signal, fullRange });
-        return { mux, encodeMs, stats, fullRange };
+          for (let i = 0; i < ranges.length; i++) jobs.push(await server.createSink(join(tmp, `${mux}-${i}.${mux === 'raw' ? ext : 'mp4'}`)));
+          signal?.throwIfAborted();
+          const t0 = Date.now(); let stats;
+          try {
+            stats = await raceAbort(signal, Promise.all(ranges.map((r, i) => pages[i].evaluate(`window.__motlab.encodeRange(${JSON.stringify({
+              ...r, sceneStart, overlays: o.overlays, videoAt: o.videoAt ?? sceneStart, scale, fps, codec: enc.codec, codecString: enc.codecString, hw: enc.hw, rc: enc.rc, qp: enc.qp, bitrate: enc.bitrate, mux, base: server.base, sink: jobs[i].id,
+              keyInterval: Math.max(1, Math.round(fps * 2)) })})`))));
+          } catch (e) { throw cancelled(e); }
+          const encodeMs = Date.now() - t0;
+          signal?.throwIfAborted();
+          let inputs = jobs.map(j => j.path);
+          if (mux === 'raw' && inputs.length > 1) {   // Annex B streams join by plain concatenation
+            const all = join(tmp, `all.${ext}`), w = createWriteStream(all);
+            try {
+              for (const p of inputs) await pipeline(createReadStream(p), w, { end: false });
+              await new Promise(r => w.end(r));
+            } catch (e) { w.destroy(); throw cancelled(e); }
+            inputs = [all];
+          }
+          const fullRange = stats[0].fullRange;
+          if (stats.some(s => s.fullRange !== fullRange)) throw new Error('the workers encoded different colour ranges');
+          await finalize({ inputs, raw: mux === 'raw', codec: enc.codec, fps, audio: o.audio && resolve(o.audio), out: part, duration: frames / fps, tmp, signal, fullRange });
+          return { mux, encodeMs, stats, fullRange };
+        } finally { await Promise.all(jobs.map(j => j.close()).map(p => p.catch(() => {}))); }
       };
 
       const want = o.mux || 'auto';
       try { res = await attempt(want === 'raw' ? 'raw' : 'mediabunny'); }
       catch (e) {
-        if (want !== 'auto' || o.signal?.aborted) throw e;
+        if (want !== 'auto' || signal?.aborted) throw cancelled(e);
         // Without the npm package the page only says it "failed to fetch" mediabunny.mjs, so the cause is named here.
         const why = hasMediabunny() ? e.message.split('\n')[0] : `mediabunny is not installed: run npm ci in ${fileURLToPath(new URL('..', import.meta.url))}`;
         log(`\nMediabunny path failed (${why}). Retrying with raw bitstream and ffmpeg.`);
         res = await attempt('raw');
       }
     }
+    // Everything is encoded: a cancel from here on stops the render before a half-finished file can be renamed.
+    signal?.throwIfAborted();
     if (o.progress !== false && process.stdout.isTTY) process.stdout.write('\r');
-    rmSync(out, { force: true }); renameSync(part, out);
+    rmSync(out, { force: true }); renameSync(part, out); renamed = true;
 
     const v = await probeVideo(out), wantDur = frames / fps;
     const muxLabel = prores
@@ -196,11 +255,18 @@ export async function renderVideo(o) {
     if (v.frames !== frames || Math.abs(v.duration - wantDur) > 0.5 / fps) throw new Error(`output check failed: ${v.frames} frames, ${v.duration} s; expected ${frames} frames, ${wantDur} s (${out})`);
     log(`SAVED ${out} (${v.frames} frames, ${v.duration.toFixed(3)} s, ${(v.size / 1e6).toFixed(1)} MB; encode ${summary.encodeSeconds.toFixed(1)} s = ${(frames / summary.encodeSeconds).toFixed(1)} fps, total ${summary.totalSeconds.toFixed(1)} s)`);
     return summary;
+  } catch (e) {
+    throw cancelled(e);
   } finally {
-    o.signal?.removeEventListener('abort', stop);
-    await Promise.all(pages.map(closePage));
-    if (ownServer) await server.close();
-    rmSync(part, { force: true }); rmSync(tmp, { recursive: true, force: true });
+    signal?.removeEventListener('abort', stop);
+    // Every page and ffmpeg of this render is closed or killed once, from here or from the abort listener, and all of
+    // it is awaited: a cancel waits for the closes it triggers, then removes the temp folder. A cleanup step that fails
+    // (a Chrome already gone, a temp file someone else holds) must not replace the error that brought us here.
+    await Promise.all(pages.map(closeOnce)).catch(() => {});
+    await Promise.all(procs.map(p => p.abort())).catch(() => {});
+    if (ownServer) await server.close().catch(() => {});
+    if (tmp) try { rmSync(tmp, { recursive: true, force: true }); } catch {}
+    try { rmSync(part, { force: true }); } catch {}
   }
 }
 

@@ -140,11 +140,14 @@ export async function launchChrome({ chromePath, extraArgs = [], profile: keep }
 
 // One page (tab) in a Chrome process: evaluate code in it and receive the messages the in-page runtime emits.
 // With create: true, opens a fresh tab (leaving Chrome's initial blank tab alive) so a Chrome process can be reused across parts.
-export async function attachPage(chrome, { create = false } = {}) {
+// onTarget(targetId): called as soon as the target exists, before the tab is attached, so a caller that has to stop
+// (a cancelled render) can close a tab whose attach is still in flight.
+export async function attachPage(chrome, { create = false, onTarget } = {}) {
   const targetId = create
     ? (await chrome.send('Target.createTarget', { url: 'about:blank' })).targetId
     : (await chrome.send('Target.getTargets')).targetInfos.find(t => t.type === 'page')?.targetId;
   if (!targetId) throw new Error('Chrome has no page target');
+  onTarget?.(targetId);
   let offExc = () => {}, offBind = () => {};
   const close = async () => {
     offExc(); offBind();
