@@ -8,6 +8,7 @@ import { themeOf, SIZES, FONT_SIZES, FONTS, GEO_IDS, COLOR_IDS, GRID_IDS, GRID_S
 import {
   localBounds, pageBounds, toLocal, drawShape, hitShape, marqueeHits,
   scaleShape, textLayout, noteLayout, NOTE_W, sampleLinePts, resetTextLayouts,
+  assetImage, releaseAssetImage,
 } from './shapes.js'
 import { boundsUnion, boundsExpand, boundsContain, clamp, rotWith } from './geometry.js'
 
@@ -77,7 +78,8 @@ export class Editor {
     container.prepend(this.canvas)
 
     this._bind()
-    this._unsubStore = this.store.listen(() => {
+    this._unsubStore = this.store.listen((diff) => {
+      this._releaseStaleAssets(diff)
       this._pruneSelection()
       this.requestRender()
       this.emit('change')
@@ -431,6 +433,41 @@ export class Editor {
     this._commitText()
     this.store.clear()
     this.setSelection([])
+  }
+  // Drop the decoded image cached for an asset: the next draw loads it again.
+  // Removing the asset record, or the last image shape that used it, does
+  // this on its own; hosts managing assets directly can call it themselves.
+  releaseAsset(assetId) {
+    releaseAssetImage(assetId)
+  }
+  // After a document change, free decodes that can no longer be drawn: an
+  // asset record that is gone or whose source changed, and an asset no image
+  // shape points at any more. A still-shared asset keeps its decode.
+  _releaseStaleAssets(diff) {
+    if (!diff) return
+    const eager = new Set() // release whatever else references these
+    const orphaned = new Set() // release unless a live image shape uses them
+    const note = (rec) => {
+      if (!rec) return
+      if (rec.typeName === 'asset') eager.add(rec.id)
+      else if (rec.type === 'image' && rec.props?.assetId) orphaned.add(rec.props.assetId)
+    }
+    for (const rec of Object.values(diff.removed || {})) note(rec)
+    for (const pair of Object.values(diff.updated || {})) {
+      if (!Array.isArray(pair)) continue
+      const [from, to] = pair
+      if (from?.typeName === 'asset' && from.src !== to?.src) eager.add(from.id)
+      const before = from?.props?.assetId
+      if (before && before !== to?.props?.assetId) orphaned.add(before)
+    }
+    if (!eager.size && !orphaned.size) return
+    if (orphaned.size) {
+      for (const s of this.store.shapes()) {
+        if (s.type === 'image' && s.props?.assetId) orphaned.delete(s.props.assetId)
+      }
+    }
+    for (const id of eager) releaseAssetImage(id)
+    for (const id of orphaned) releaseAssetImage(id)
   }
   selectAll() {
     if (this.tool !== 'select') this.setTool('select')
@@ -1625,17 +1662,17 @@ export class Editor {
     return new Promise((resolve) => canvas.toBlob((blob) => resolve(blob), 'image/png'))
   }
   async _decodeAssets(shapes) {
+    // share the decode the screen already started: a shape drawn on canvas
+    // decodes once and the export waits on the same Image
     const waits = []
     for (const s of shapes) {
       if (s.type !== 'image' || !s.props.assetId) continue
-      const a = this.store.asset(s.props.assetId)
-      if (!a) continue
-      waits.push(new Promise((res) => {
-        const img = new Image()
-        img.onload = res
-        img.onerror = res
-        img.src = a.src
-        if (img.complete) res()
+      const assetId = s.props.assetId
+      if (!this.store.asset(assetId)) continue
+      waits.push(new Promise((resolve) => {
+        // a ready image resolves at once; otherwise the waiter fires on load
+        // or failure — either way the export doesn't hang on a broken asset
+        if (assetImage(this.store, assetId, resolve)) resolve()
       }))
     }
     await Promise.all(waits)
@@ -1677,7 +1714,9 @@ export class Editor {
         // the floating textarea is the visible text while editing — but only on
         // screen; capture/export have no DOM, so they keep the canvas text
         hideText: hideEditing && this.editing?.id === s.id ? this.editing.field : null,
-        onAssetLoad: () => this.requestRender(),
+        // redraw when an image finishes decoding; on failure the placeholder
+        // is already on screen and the next draw retries the load
+        onAssetLoad: (ok) => { if (ok) this.requestRender() },
       })
     }
     ctx.setTransform(1, 0, 0, 1, 0, 0)

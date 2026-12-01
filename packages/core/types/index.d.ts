@@ -145,8 +145,17 @@ export function pageBounds(shape: ShapeRecord): Bounds
 export function drawShape(
   ctx: CanvasRenderingContext2D,
   shape: ShapeRecord,
-  opts: { theme: Theme; store: Store; zoom?: number; ghost?: boolean; onAssetLoad?: () => void }
+  opts: { theme: Theme; store: Store; zoom?: number; ghost?: boolean; onAssetLoad?: (ok: boolean) => void }
 ): void
+/**
+ * The decoded image for an asset, or null while it loads (the caller draws a
+ * placeholder). Concurrent calls for one asset share a single Image; once it
+ * decodes — or fails — every waiting callback fires with whether it loaded.
+ * A failed load is retried on the next call.
+ */
+export function assetImage(store: Store, assetId: string, onReady?: (ok: boolean) => void): HTMLImageElement | null
+/** Drop an asset's cached decode so the next draw loads it again. */
+export function releaseAssetImage(assetId: string): boolean
 /** Point hit-test in page space. */
 export function hitShape(shape: ShapeRecord, px: number, py: number, tol: number, store: Store): boolean
 

@@ -199,19 +199,81 @@ function geoLabelLayout(shape) {
 }
 
 // ---- image assets ----------------------------------------------------------
+// One decode per asset, shared by every shape that uses it. An entry stays
+// until its asset leaves the document (or its source is replaced); a failed
+// decode is remembered so the next draw can try again instead of giving up.
 
-const imgCache = new Map() // assetId -> { img, ready }
+const imgCache = new Map() // assetId -> { img, src, status: 'loading'|'ready'|'error', waiters: Set }
+
+// Notify every draw that asked for this asset while it was decoding. A
+// stale entry (released or replaced meanwhile) is left alone: its image is
+// no longer in the cache, so its callbacks have nothing left to wake.
+function settleAsset(assetId, entry, status) {
+  if (imgCache.get(assetId) !== entry) return
+  entry.status = status
+  const waiters = entry.waiters
+  entry.waiters = new Set()
+  for (const fn of waiters) {
+    try { fn(status === 'ready') } catch (e) { console.warn('asset image callback failed', e) }
+  }
+}
+
+// The decoded image for an asset, or null while it loads (the caller draws
+// its placeholder). Repeated calls for the same asset share one Image; the
+// first draw that gets a ready image returns it. onReady fires for every
+// waiting draw once the load succeeds or fails.
 export function assetImage(store, assetId, onReady) {
-  let e = imgCache.get(assetId)
-  if (e) return e.ready ? e.img : null
   const asset = store.asset(assetId)
-  if (!asset) return null
+  if (!asset) {
+    // the asset is gone — stop holding a decode for it
+    if (imgCache.has(assetId)) releaseAssetImage(assetId)
+    return null
+  }
+  let entry = imgCache.get(assetId)
+  if (entry && entry.src !== asset.src) {
+    // same id, replaced source: the old decode is stale
+    releaseAssetImage(assetId)
+    entry = null
+  }
+  if (entry) {
+    if (entry.status === 'ready') return entry.img
+    if (entry.status === 'loading') {
+      if (onReady) entry.waiters.add(onReady)
+      return null
+    }
+    // a failed decode is retried on the next draw rather than cached forever
+    releaseAssetImage(assetId)
+    entry = null
+  }
   const img = new Image()
-  e = { img, ready: false }
-  imgCache.set(assetId, e)
-  img.onload = () => { e.ready = true; onReady && onReady() }
+  entry = { img, src: asset.src, status: 'loading', waiters: new Set() }
+  if (onReady) entry.waiters.add(onReady)
+  imgCache.set(assetId, entry)
+  img.onload = () => settleAsset(assetId, entry, 'ready')
+  img.onerror = () => settleAsset(assetId, entry, 'error')
   img.src = asset.src
   return null
+}
+
+// Drop the cached decode for an asset — call it when the image shape or the
+// asset record is removed, or when its source is replaced. The next draw
+// starts a fresh load. Returns true when something was actually cached.
+export function releaseAssetImage(assetId) {
+  const entry = imgCache.get(assetId)
+  if (!entry) return false
+  imgCache.delete(assetId)
+  // wake anyone still waiting (a failed load): the decode they were hoping
+  // for is gone, so let their promise settle instead of hanging
+  const waiters = entry.waiters
+  entry.waiters = new Set()
+  for (const fn of waiters) {
+    try { fn(false) } catch (e) { console.warn('asset image callback failed', e) }
+  }
+  entry.img.onload = null
+  entry.img.onerror = null
+  // releasing the source lets the browser drop the decoded bitmap now
+  try { entry.img.src = '' } catch {}
+  return true
 }
 
 // ---- rendering -------------------------------------------------------------
