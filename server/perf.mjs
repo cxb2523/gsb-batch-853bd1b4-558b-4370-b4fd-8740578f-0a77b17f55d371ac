@@ -27,7 +27,15 @@ console.log(`20-fighter sim.advance(): ${totalMs.toFixed(1)}ms for ${TICKS} tick
 // one snapshot broadcast to every player+spectator at SNAPSHOT_HZ.
 const buf = sim.createStateBuffer();
 sim.saveState(buf);
-const snapshotBytes = encodeSnapshot({ tick: 1, ackedInputTick: 1, state: buf }).byteLength;
+const blast = sim.getCurrentBlastRect();
+const arena = {
+  aliveCount: sim.getAliveCount(),
+  blastMinX: blast.minX,
+  blastMaxX: blast.maxX,
+  blastMinY: blast.minY,
+  blastMaxY: blast.maxY,
+};
+const snapshotBytes = encodeSnapshot({ tick: 1, ackedInputTick: 1, arena, state: buf }).byteLength;
 const inputBytesPerPlayerPerSec = INPUT_FRAME_BYTES * 60;
 const snapshotBytesPerPlayerPerSec = snapshotBytes * SNAPSHOT_HZ;
 console.log(`state buffer: ${buf.length} i32 words -> snapshot frame ${snapshotBytes} bytes`);

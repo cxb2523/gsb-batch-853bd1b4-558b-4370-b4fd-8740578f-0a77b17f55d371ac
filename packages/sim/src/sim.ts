@@ -627,6 +627,16 @@ export class Sim {
     return count;
   }
 
+  /** Number of fighters still in the match (not permanently eliminated).
+   * Public counterpart of the internal aliveCount() used by the shrink
+   * schedule and match-over check. The server stamps this, alongside the
+   * current blast rect, into every outgoing snapshot so a spectator can
+   * rebuild exactly the same boundary the fighters are playing against
+   * without re-deriving it from per-fighter state words. */
+  getAliveCount(): number {
+    return this.aliveCount();
+  }
+
   /** For 'battleRoyale'/'stocks': index of the sole remaining fighter, or
    * null if the match is still ongoing or ended in a simultaneous multi-KO
    * with no survivor.

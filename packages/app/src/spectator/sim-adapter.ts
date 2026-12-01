@@ -39,6 +39,10 @@ export class SimMatchAdapter implements MatchAdapter {
     return out;
   }
 
+  aliveCount(): number {
+    return this.match.sim.getAliveCount();
+  }
+
   liveArenaBounds(): LiveArenaBounds | null {
     const rect = this.match.sim.getCurrentBlastRect();
     return {

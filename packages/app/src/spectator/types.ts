@@ -26,6 +26,11 @@ export interface MatchAdapter {
   update(): void;
   status(index: number): FighterMatchStatus;
   survivorIndices(): number[];
+  /** Fighters still in the match right now. An eliminated spectator must
+   * see the same count the fighters' shrink schedule used; the server
+   * stamps it into every snapshot (see WireArenaSample), so an adapter
+   * backed by the live sim reads it straight from there. */
+  aliveCount(): number;
   /** Null when the arena isn't shrinking (not implemented by the current
    * sim yet) — callers fall back to the renderer's static stage bounds. */
   liveArenaBounds(): LiveArenaBounds | null;

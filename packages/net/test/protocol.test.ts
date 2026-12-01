@@ -5,6 +5,8 @@ import {
   decodeInput,
   encodeSnapshot,
   decodeSnapshot,
+  SnapshotStreamEncoder,
+  SnapshotStreamDecoder,
   parseClientControl,
   MAX_SESSION_REPORT_BYTES,
   sanitiseName,
@@ -46,27 +48,73 @@ describe('input frame encode/decode', () => {
 });
 
 describe('snapshot encode/decode', () => {
-  test('round-trips header and state words', () => {
+  test('round-trips header, arena sample and state words', () => {
     const state = new Int32Array([1, -2, 3, -400000, 0]);
-    const wire = { tick: 999, ackedInputTick: 998, state };
+    const arena = {
+      aliveCount: 12,
+      blastMinX: -100,
+      blastMaxX: 100,
+      blastMinY: -50,
+      blastMaxY: 50,
+    };
+    const wire = { tick: 999, ackedInputTick: 998, arena, state };
     const bytes = encodeSnapshot(wire);
     const decoded = decodeSnapshot(bytes);
     assert.ok(decoded);
     assert.equal(decoded!.tick, 999);
     assert.equal(decoded!.ackedInputTick, 998);
+    assert.deepEqual(decoded!.arena, arena);
     assert.deepEqual(Array.from(decoded!.state), Array.from(state));
   });
 
   test('round-trips an empty state buffer', () => {
-    const bytes = encodeSnapshot({ tick: 1, ackedInputTick: 0, state: new Int32Array(0) });
+    const bytes = encodeSnapshot({
+      tick: 1,
+      ackedInputTick: 0,
+      arena: { aliveCount: 0, blastMinX: 0, blastMaxX: 0, blastMinY: 0, blastMaxY: 0 },
+      state: new Int32Array(0),
+    });
     const decoded = decodeSnapshot(bytes);
     assert.equal(decoded!.state.length, 0);
   });
 
   test('rejects a payload that is not a whole number of 4-byte words', () => {
-    const bytes = encodeSnapshot({ tick: 1, ackedInputTick: 0, state: new Int32Array([1]) });
+    const bytes = encodeSnapshot({
+      tick: 1,
+      ackedInputTick: 0,
+      arena: { aliveCount: 1, blastMinX: 0, blastMaxX: 0, blastMinY: 0, blastMaxY: 0 },
+      state: new Int32Array([1]),
+    });
     const truncated = bytes.slice(0, bytes.length - 1);
     assert.equal(decodeSnapshot(truncated), null);
+  });
+});
+
+describe('snapshot stream: arena sample carried on every frame', () => {
+  test('both keyframes and deltas carry the authoritative arena sample through encode/decode', () => {
+    const encoder = new SnapshotStreamEncoder();
+    const decoder = new SnapshotStreamDecoder();
+    const state = new Int32Array([1, 2, 3, 4]);
+    const arena0 = { aliveCount: 20, blastMinX: -800, blastMaxX: 800, blastMinY: -400, blastMaxY: 400 };
+    const arena1 = { aliveCount: 15, blastMinX: -600, blastMaxX: 600, blastMinY: -350, blastMaxY: 350 };
+
+    // First encode is always a keyframe (tag 2).
+    const first = encoder.encode(100, 0, state, arena0);
+    assert.equal(first[0], 2);
+    const s0 = decoder.decode(first);
+    assert.ok(s0);
+    assert.deepEqual(s0!.arena, arena0);
+
+    // Second encode is a delta (tag 3) with state changed, and must still
+    // carry the latest arena sample.
+    const state2 = new Int32Array([1, 2, 99, 4]);
+    const second = encoder.encode(101, 0, state2, arena1);
+    assert.equal(second[0], 3);
+    const s1 = decoder.decode(second);
+    assert.ok(s1);
+    assert.equal(s1!.tick, 101);
+    assert.deepEqual(s1!.arena, arena1, 'delta frames must carry the arena sample too');
+    assert.deepEqual(Array.from(s1!.state), Array.from(state2));
   });
 });
 

@@ -10,6 +10,7 @@ import { Hud } from './ui/hud.ts';
 import { SpectatorBanner } from './ui/spectator-banner.ts';
 import { SimMatchAdapter } from './spectator/sim-adapter.ts';
 import { SpectatorController } from './spectator/controller.ts';
+import { SnapshotMatchAdapter } from './spectator/snapshot-adapter.ts';
 import { NetMatch, clearStoredResumeToken, type ConnectionState } from './net-match.ts';
 import { getMatchesPlayed } from './matches-played.ts';
 import { EliminationRatingOffer } from './elimination-rating.ts';
@@ -94,6 +95,16 @@ if (showDebugHint) {
 let match: Match | null = null;
 let adapter: SimMatchAdapter | null = null;
 let spectator: SpectatorController | null = null;
+// Online spectating (an eliminated player, or a ?watch= link). Kept separate
+// from the local-match adapter/spectator above: online has no local Sim to
+// read, so it is backed by NetMatch's snapshot stream (SnapshotMatchAdapter +
+// NetMatch's monotonic SpectatorArenaTracker) instead. Rebuilt per online
+// match, and torn down (deactivate + release) when spectating ends, so no
+// camera/boundary state leaks into the next match -- see beginOnlineMatch.
+let onlineSpectator: SpectatorController | null = null;
+// Wall-clock of the previous online-spectate frame, for the same smoothed
+// camera dt the local path uses. Reset when a spectate session starts.
+let onlineLastFrameTimeMs: number | null = null;
 let matchGeneration = 0;
 let lastFrameTimeMs: number | null = null;
 // Tracks which mode the most recently finished match was so the shared
@@ -771,6 +782,11 @@ async function beginOnlineMatch(requeued = false, joinCode?: string, spectate = 
       inMatchSettingsButton.classList.add('hidden');
       inMatchFeedbackButton.classList.add('hidden');
   touchControls.hide();
+  // Leave any spectate session from the previous online match: release its
+  // camera and boundary track so nothing carries into this one. The new
+  // match builds a fresh SpectatorController/adapter in onMatchStart below.
+  onlineSpectator?.deactivate();
+  onlineSpectator = null;
   const generation = ++matchGeneration;
 
   if (match) {
@@ -978,6 +994,82 @@ async function beginOnlineMatch(requeued = false, joinCode?: string, spectate = 
       // only; does not touch sim state.
       netMatch?.renderer.announceLocalPlayer(getMatchesPlayed() === 1);
     },
+    // Spectate camera for online play. Runs every rendered frame, after the
+    // frame is built (so it sees this frame's authoritative
+    // liveArenaBounds) and before it is painted. Active only once this
+    // client holds no fighter of its own -- a ?watch= link from the start,
+    // or an eliminated player from the moment their elimination lands --
+    // which is exactly the condition the local-match transformFrame uses
+    // for LOCAL_SLOT. The camera is a SpectatorController backed by the
+    // snapshot stream (SnapshotMatchAdapter), so its boundary is the same
+    // authoritative one the fighters play against (NetMatch's
+    // SpectatorArenaTracker), not a locally re-derived one.
+    transformFrame: (frame) => {
+      const current = netMatch;
+      if (!current) return frame;
+      const spectatingNow = current.localSlot() < 0 || eliminatedThisOnlineMatch;
+      if (!spectatingNow) {
+        // Stopped spectating (a new seat, or left): release the camera so no
+        // boundary/camera state leaks into the next match.
+        if (onlineSpectator) {
+          onlineSpectator.deactivate();
+          onlineSpectator = null;
+        }
+        return frame;
+      }
+      const arena = current.spectatorArenaBounds();
+      // Rebuild-from-latest: do not start the camera until the first
+      // authoritative snapshot boundary of THIS match has arrived. That
+      // guarantees the very first spectated frame is framed on the current
+      // boundary rather than a stale one from a previous match/connection.
+      if (!arena) return frame;
+
+      if (!onlineSpectator) {
+        const fighterCount = frame.fighters.length;
+        onlineSpectator = new SpectatorController(
+          new SnapshotMatchAdapter({
+            fighterCount,
+            fighters: () => current.latestFighterSnapshots(),
+            arenaBounds: () => current.spectatorArenaBounds(),
+            aliveCount: () => current.spectatorAliveCount(),
+            isOver: () => current.isOver(),
+          }),
+          // Pure spectators hold slot -1 (never matched). An eliminated
+          // player's localSlot() is also -1 once eliminated, so their own
+          // (now-eliminated) fighter is never a follow/cycle target anyway.
+          current.localSlot(),
+          {
+            centerX: (arena.minX + arena.maxX) / 2,
+            centerY: (arena.minY + arena.maxY) / 2,
+            scale: 3,
+          },
+        );
+        onlineSpectator.activate();
+        onlineLastFrameTimeMs = null;
+      }
+
+      const now = performance.now();
+      const dtSeconds =
+        onlineLastFrameTimeMs === null ? 1 / 60 : Math.min(0.1, (now - onlineLastFrameTimeMs) / 1000);
+      onlineLastFrameTimeMs = now;
+
+      const { width: viewWidth, height: viewHeight } = current.renderer.viewSize;
+      // A canvas that has not been sized yet (0x0 during early layout or
+      // after a context loss) would divide by zero in the framing math;
+      // skip the override this frame and let the renderer's own safe
+      // fallback draw. The boundary itself is still drawn from the tracker.
+      if (viewWidth <= 0 || viewHeight <= 0) {
+        return { ...frame, liveArenaBounds: arena, localPlayerIndex: undefined };
+      }
+      const cameraOverride = onlineSpectator.update({
+        positions: frame.fighters.map((f) => ({ x: f.x, y: f.y })),
+        viewWidth,
+        viewHeight,
+        arena,
+        dtSeconds,
+      });
+      return { ...frame, liveArenaBounds: arena, cameraOverride, localPlayerIndex: undefined };
+    },
     onEliminated: (placement, totalFighters) => {
       matchIntro.hide();
       eliminatedThisOnlineMatch = true;
@@ -1163,6 +1255,9 @@ async function beginMatch(): Promise<void> {
   attractMode.stop();
   spectatorBanner.hide();
   matchOverlay.hide();
+  // Leaving any online spectate session: release its camera/boundary state.
+  onlineSpectator?.deactivate();
+  onlineSpectator = null;
   hud.show();
       inMatchMovesButton.classList.remove('hidden');
       inMatchSettingsButton.classList.remove('hidden');
@@ -1348,12 +1443,12 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault();
     match?.toggleDebug();
     netMatch?.toggleDebug();
-  } else if (e.code === 'Tab' && spectator?.isActive) {
+  } else if (e.code === 'Tab' && (spectator?.isActive || onlineSpectator?.isActive)) {
     e.preventDefault();
-    spectator.cycleNext();
-  } else if (e.code === 'KeyO' && spectator?.isActive) {
+    (spectator?.isActive ? spectator : onlineSpectator)?.cycleNext();
+  } else if (e.code === 'KeyO' && (spectator?.isActive || onlineSpectator?.isActive)) {
     e.preventDefault();
-    spectator.toggleOverview();
+    (spectator?.isActive ? spectator : onlineSpectator)?.toggleOverview();
   }
 });
 

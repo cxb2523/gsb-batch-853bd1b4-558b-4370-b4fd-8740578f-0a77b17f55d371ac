@@ -230,11 +230,28 @@ Protocol version 4 (control feel: input buffer, coyote time, short hop,
 fast-fall) added six per-fighter state fields, so snapshots carry six more
 values per fighter; no framing changed.
 
+Protocol version 5 (2026-12-01, spectator safe-zone sync) added an
+**arena sample** to the header of *every* snapshot frame, keyframe and
+delta alike (see `WireArenaSample` in `packages/net/src/protocol.ts`). It
+carries the authoritative current blast rectangle (`blastMin/MaxX/Y`,
+Q16.16) and live fighter count (`aliveCount`) the server's sim is using at
+that tick. A spectator — an eliminated player, or a `?watch=` link — frames
+its camera and draws the ring from this, instead of re-deriving the
+boundary from per-fighter state words it only sees at the reduced spectator
+snapshot rate; that local re-derivation was what let the spectated boundary
+lag behind, or freeze on an old rect, relative to the fighters. The client
+consumer (`SpectatorArenaTracker` in `packages/app/src/spectator`) also
+clamps the ring to only ever close (an out-of-order frame can never expand
+it back out) and resets on `startMatch` so a reconnect/mid-match join
+rebuilds from its own first snapshot rather than a cached one.
+
 ### Full keyframe (`tag=2`, `SNAPSHOT`)
 
-Header (9 bytes): `tag(1)=2 | tick(u32 LE) | ackedInputTick(u32 LE)`, then
-the full serialized sim `StateBuffer` as consecutive `i32` LE words (see
-`Sim.saveState`/`loadState` in `packages/sim`). Sent:
+Header (27 bytes): `tag(1)=2 | tick(u32 LE) | ackedInputTick(u32 LE) |
+aliveCount(u16 LE) | blastMinX(i32 LE) | blastMaxX(i32 LE) | blastMinY(i32 LE)
+| blastMaxY(i32 LE)`, then the full serialized sim `StateBuffer` as
+consecutive `i32` LE words (see `Sim.saveState`/`loadState` in
+`packages/sim`). Sent:
 
 - as the very first snapshot on any connection (fresh join, resumed
   reconnect — a connection can never be sent a delta against a baseline it
@@ -244,10 +261,13 @@ the full serialized sim `StateBuffer` as consecutive `i32` LE words (see
 
 ### Delta (`tag=3`, `SNAPSHOT_DELTA`)
 
-Header (15 bytes): `tag(1)=3 | tick(u32 LE) | ackedInputTick(u32 LE) |
-baseTick(u32 LE) | changedCount(u16 LE)`, then `changedCount` entries of
-`index(u16 LE) | value(i32 LE)` (6 bytes each) — the sparse set of
-`StateBuffer` words that changed since `baseTick`.
+Header (33 bytes): `tag(1)=3 | tick(u32 LE) | ackedInputTick(u32 LE) |
+baseTick(u32 LE) | changedCount(u16 LE) | arena sample(18)`, then
+`changedCount` entries of `index(u16 LE) | value(i32 LE)` (6 bytes each) —
+the sparse set of `StateBuffer` words that changed since `baseTick`. The
+arena sample repeats the version-5 block (`aliveCount(u16) | 4 x edge(i32)`)
+on every delta, not just keyframes, so the boundary stays current frame by
+frame for a spectator rather than only being refreshed once a second.
 
 `baseTick` names the specific full keyframe this delta is relative to for
 *this connection*. A delta is always relative to the last keyframe sent on

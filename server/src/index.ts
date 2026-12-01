@@ -316,8 +316,25 @@ function makeEventsFor(matchId: string) {
     onSnapshot(tick: number, acked: Map<number, number>) {
       const match = manager.getMatch(matchId);
       if (!match || !match.sim) return;
-      const buf = match.sim.createStateBuffer();
-      match.sim.saveState(buf);
+      const sim = match.sim;
+      const buf = sim.createStateBuffer();
+      sim.saveState(buf);
+      // Authoritative safe-zone state, read once per tick off the same live
+      // sim that produced `buf`, and stamped into every outgoing snapshot
+      // (players and spectators alike). A spectator rebuilds the boundary
+      // from this instead of stepping its own shrink schedule from
+      // per-fighter counts it only sees at the spectator snapshot rate --
+      // that derivation was what made the eliminated player's ring lag
+      // behind, or freeze, relative to the fighters. See
+      // [[Spectator Safe-Zone Boundary Sync]].
+      const blast = sim.getCurrentBlastRect();
+      const arena = {
+        aliveCount: sim.getAliveCount(),
+        blastMinX: blast.minX,
+        blastMaxX: blast.maxX,
+        blastMinY: blast.minY,
+        blastMaxY: blast.maxY,
+      };
       // This callback already only fires once per SNAPSHOT_EVERY_N_TICKS
       // (20Hz) -- skip alternate firings for spectator connections to land
       // on ~10Hz for them (SPECTATOR_SNAPSHOT_DIVISOR), without touching
@@ -335,7 +352,7 @@ function makeEventsFor(matchId: string) {
         // 0 for them rather than a per-slot lookup that has no meaning for
         // that connection.
         const ackedInputTick = spectator ? 0 : acked.get(c.slot) ?? 0;
-        sendBinary(c, c.snapshotEncoder.encode(tick, ackedInputTick, buf));
+        sendBinary(c, c.snapshotEncoder.encode(tick, ackedInputTick, buf, arena));
       }
     },
     onEliminated(slot: number, placement: number, tick: number) {

@@ -28,8 +28,16 @@
  *  see "Binary: snapshot delta" below and the "Bandwidth Reduction Pass
  *  2026-09-11" wiki page. A mismatch is still refused explicitly at the
  *  handshake rather than silently misbehaving -- see the module comment
- *  above. (Was bumped to 2 for resume-token reconnection support.) */
-export const PROTOCOL_VERSION = 4;
+ *  above. (Was bumped to 2 for resume-token reconnection support.)
+ *
+ *  Bumped to 5 for the spectator arena sample (2026-12-01): every snapshot
+ *  frame, keyframe or delta, now carries the authoritative current blast
+ *  rectangle and live fighter count in its header (see "Binary: snapshot"
+ *  below). A spectator rebuilds the safe-zone boundary from this block
+ *  instead of re-deriving it from per-fighter state words, so an eliminated
+ *  player's view cannot lag behind or freeze on an old rect. Wire framing
+ *  changed (header grew), hence the bump. */
+export const PROTOCOL_VERSION = 5;
 
 /** Snapshots per second sent to each client. The sim runs at 60Hz; clients
  *  interpolate between snapshots and predict their own fighter, so the
@@ -637,14 +645,56 @@ export function decodeInput(bytes: Uint8Array): WireInput | null {
 // Binary: snapshot (server -> client)
 // ---------------------------------------------------------------------------
 
-/** tag(1) + tick(4) + ackedInputTick(4) = 9 bytes, then the Int32 state words. */
-export const SNAPSHOT_HEADER_BYTES = 9;
+/** The authoritative safe-zone state at one tick, carried in the header of
+ *  every snapshot frame (full keyframe or delta). The server reads it
+ *  straight off its own live sim (blastMin/Max* + aliveCount), so a
+ *  spectator -- whose local sim cannot be trusted to have stepped the
+ *  same shrink schedule while it was eliminated -- rebuilds the *exact*
+ *  boundary the fighting clients are playing against, instead of deriving
+ *  its own from per-fighter words or freezing on a stale rect. Q16.16
+ *  fixed-point words, same units as the sim's blast rect. */
+export interface WireArenaSample {
+  /** Fighters still in the match (not permanently eliminated) at this tick. */
+  aliveCount: number;
+  blastMinX: number;
+  blastMaxX: number;
+  blastMinY: number;
+  blastMaxY: number;
+}
+
+/** aliveCount(u16) + 4 x blast edge(i32) = 18 bytes, at the tail of every
+ *  snapshot header. */
+export const ARENA_SAMPLE_BYTES = 18;
+
+function writeArenaSample(view: DataView, offset: number, arena: WireArenaSample): void {
+  view.setUint16(offset, arena.aliveCount & 0xffff, true);
+  view.setInt32(offset + 2, arena.blastMinX | 0, true);
+  view.setInt32(offset + 6, arena.blastMaxX | 0, true);
+  view.setInt32(offset + 10, arena.blastMinY | 0, true);
+  view.setInt32(offset + 14, arena.blastMaxY | 0, true);
+}
+
+function readArenaSample(view: DataView, offset: number): WireArenaSample {
+  return {
+    aliveCount: view.getUint16(offset, true),
+    blastMinX: view.getInt32(offset + 2, true),
+    blastMaxX: view.getInt32(offset + 6, true),
+    blastMinY: view.getInt32(offset + 10, true),
+    blastMaxY: view.getInt32(offset + 14, true),
+  };
+}
+
+/** tag(1) + tick(4) + ackedInputTick(4) + arena sample(18) = 27 bytes, then
+ *  the Int32 state words. */
+export const SNAPSHOT_HEADER_BYTES = 9 + ARENA_SAMPLE_BYTES;
 
 export interface WireSnapshot {
   tick: number;
   /** The most recent input tick the server has received from this client.
    *  The client uses it to discard inputs it no longer needs to re-apply. */
   ackedInputTick: number;
+  /** Authoritative safe-zone state at `tick` (see WireArenaSample). */
+  arena: WireArenaSample;
   state: Int32Array;
 }
 
@@ -655,6 +705,7 @@ export function encodeSnapshot(snapshot: WireSnapshot): Uint8Array {
   view.setUint8(0, BinaryTag.SNAPSHOT);
   view.setUint32(1, snapshot.tick >>> 0, true);
   view.setUint32(5, snapshot.ackedInputTick >>> 0, true);
+  writeArenaSample(view, 9, snapshot.arena);
   // Copy word by word with an explicit little-endian write rather than a
   // typed-array set: the state buffer's byte order must not depend on the
   // endianness of whichever machine the server happens to run on.
@@ -678,6 +729,7 @@ export function decodeSnapshot(bytes: Uint8Array): WireSnapshot | null {
   return {
     tick: view.getUint32(1, true),
     ackedInputTick: view.getUint32(5, true),
+    arena: readArenaSample(view, 9),
     state,
   };
 }
@@ -697,15 +749,21 @@ export function decodeSnapshot(bytes: Uint8Array): WireSnapshot | null {
 // this frame type.
 // ---------------------------------------------------------------------------
 
-/** tag(1) + tick(4) + ackedInputTick(4) + baseTick(4) + changedCount(2) =
- *  15 bytes, then changedCount * (index(2) + value(4)) = 6 bytes/change. */
-export const SNAPSHOT_DELTA_HEADER_BYTES = 15;
+/** tag(1) + tick(4) + ackedInputTick(4) + baseTick(4) + changedCount(2) +
+ *  arena sample(18) = 33 bytes, then changedCount * (index(2) + value(4)) =
+ *  6 bytes/change. */
+export const SNAPSHOT_DELTA_HEADER_BYTES = 15 + ARENA_SAMPLE_BYTES;
 
 export interface WireSnapshotDelta {
   tick: number;
   ackedInputTick: number;
   /** The tick of the full SNAPSHOT this delta is relative to. */
   baseTick: number;
+  /** Authoritative safe-zone state at `tick`. Sent on every delta, not just
+   *  keyframes: the boundary is presentation-critical for a spectator and
+   *  must track the sim every frame it is broadcast, so it is cheap enough
+   *  (18 bytes) to repeat rather than reconstruct from changed state words. */
+  arena: WireArenaSample;
   changed: Array<{ index: number; value: number }>;
 }
 
@@ -718,6 +776,7 @@ export function encodeSnapshotDelta(delta: WireSnapshotDelta): Uint8Array {
   view.setUint32(5, delta.ackedInputTick >>> 0, true);
   view.setUint32(9, delta.baseTick >>> 0, true);
   view.setUint16(13, n, true);
+  writeArenaSample(view, 15, delta.arena);
   let off = SNAPSHOT_DELTA_HEADER_BYTES;
   for (const c of delta.changed) {
     view.setUint16(off, c.index, true);
@@ -743,6 +802,7 @@ export function decodeSnapshotDelta(bytes: Uint8Array): WireSnapshotDelta | null
     tick: view.getUint32(1, true),
     ackedInputTick: view.getUint32(5, true),
     baseTick: view.getUint32(9, true),
+    arena: readArenaSample(view, 15),
     changed,
   };
 }
@@ -766,7 +826,7 @@ export class SnapshotStreamEncoder {
     this.sinceKeyframe = 0;
   }
 
-  encode(tick: number, ackedInputTick: number, state: Int32Array): Uint8Array {
+  encode(tick: number, ackedInputTick: number, state: Int32Array, arena: WireArenaSample): Uint8Array {
     const needsKeyframe =
       this.lastSentState === null ||
       this.lastSentTick === null ||
@@ -776,7 +836,7 @@ export class SnapshotStreamEncoder {
       this.sinceKeyframe = 0;
       this.lastSentState = state.slice();
       this.lastSentTick = tick;
-      return encodeSnapshot({ tick, ackedInputTick, state });
+      return encodeSnapshot({ tick, ackedInputTick, arena, state });
     }
     const baseTick = this.lastSentTick as number;
     const prev = this.lastSentState as Int32Array;
@@ -787,7 +847,7 @@ export class SnapshotStreamEncoder {
     this.sinceKeyframe += 1;
     this.lastSentState = state.slice();
     this.lastSentTick = tick;
-    return encodeSnapshotDelta({ tick, ackedInputTick, baseTick, changed });
+    return encodeSnapshotDelta({ tick, ackedInputTick, baseTick, arena, changed });
   }
 }
 
@@ -827,7 +887,7 @@ export class SnapshotStreamDecoder {
       for (const c of delta.changed) state[c.index] = c.value;
       this.lastState = state;
       this.lastTick = delta.tick;
-      return { tick: delta.tick, ackedInputTick: delta.ackedInputTick, state };
+      return { tick: delta.tick, ackedInputTick: delta.ackedInputTick, arena: delta.arena, state };
     }
     return null;
   }

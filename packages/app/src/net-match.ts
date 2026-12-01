@@ -36,6 +36,7 @@ import { currentArenaBounds, previewArenaBounds } from './arena-preview.ts';
 import { resyncLocalTickAfterSnapshot } from './reconnect-resync.ts';
 import { reconcilePrediction } from './prediction-replay.ts';
 import { getMatchesPlayed, recordMatchPlayed } from './matches-played.ts';
+import { SpectatorArenaTracker } from './spectator/arena-tracker.ts';
 
 // See packages/app/src/match.ts for why these mirror the sim's private
 // ItemState enum and the stylized hazard marker size instead of importing
@@ -60,6 +61,7 @@ import { countdownLabel, GO_LABEL } from './start-countdown.ts';
 import { isEnemyInRange, type AttackHintSample } from './attack-hint.ts';
 import { EffectsAudioBridge } from './effects-audio.ts';
 import type { PendingHitEffect, PendingEliminationEffect } from '@bash-fighter/render';
+import type { LiveArenaBounds } from './spectator/types.ts';
 
 // Placeholder used only until the real match arena is known (see
 // startMatch, which calls renderer.setStageBounds(...) with the actual
@@ -143,6 +145,12 @@ export interface NetMatchEvents {
    *  "GO!") and with null once it is over. Presentation only. */
   onCountdown?(label: string | null): void;
   onMatchBegan?(slot: number, name: string, joinedLate: boolean): void;
+  /** Runs right before a frame is handed to the renderer, mirroring
+   * MatchEvents.transformFrame. Lets main.ts supply the spectator camera
+   * (follow / overview / smoothed) and its own liveArenaBounds without the
+   * NetMatch/renderer needing to know about spectate policy. Omitted means
+   * "paint the frame as built" -- the online non-spectating path. */
+  transformFrame?(frame: RenderFrame): RenderFrame;
   /** Fired once when the canvas's WebGL context is lost (see
    * packages/render/src/index.ts's Renderer.onContextLost). The match
    * keeps running server-side regardless -- this is presentation-only,
@@ -421,6 +429,12 @@ export class NetMatch {
   private attackOrSpecialPressed = false;
   private attackHintShown = false;
   private latestFighters: readonly FighterSnapshot[] = [];
+  /** Authoritative safe-zone boundary track for spectating (see
+   *  arena-tracker.ts). Fed on every applied snapshot in handleBinary; reset
+   *  on startMatch() so a new/resumed match rebuilds from its own first
+   *  snapshot rather than inheriting the previous connection's ring. Read by
+   *  the spectator adapter (main.ts) for the camera's visible area. */
+  private readonly spectatorArena = new SpectatorArenaTracker();
 
   constructor(
     url: string,
@@ -853,6 +867,20 @@ export class NetMatch {
     // this field carried real data.
     this.countdownShown = null;
     this.matchSettings = resolveMatchSettings((settings as Partial<MatchSettings>) ?? {});
+    // Rebuild-from-latest: a startMatch() means a new connection to a new
+    // (or resumed) match. Every cached snapshot-derived view -- the raw
+    // prev/curr state, and the spectator's safe-zone track -- is dropped so
+    // the first frame after this rebuilds from that match's own snapshots
+    // rather than rendering one frame against the previous match's/previous
+    // connection's boundary. See [[Spectator Safe-Zone Boundary Sync]].
+    this.prevSnapState = null;
+    this.currSnapState = null;
+    this.currSnapAt = 0;
+    this.currSnapTick = 0;
+    this.currSnapHash = '';
+    this.latestFighters = [];
+    this.snapIntervalMs = SNAPSHOT_INTERVAL_MS;
+    this.spectatorArena.reset();
     this.localSim = createMatchSim(seed, numFighters, this.matchSettings, this.characters, arenaId);
     this.renderSim = createMatchSim(seed, numFighters, this.matchSettings, this.characters, arenaId);
     // The server always builds matches via createMatchSim too (see
@@ -970,6 +998,23 @@ export class NetMatch {
   private handleBinary(bytes: Uint8Array): void {
     const snap = this.snapshotDecoder.decode(bytes);
     if (!snap || !this.localSim) return;
+
+    // Feed the authoritative safe-zone sample to the spectator tracker on
+    // every applied frame. This is the single source of the boundary a
+    // spectator sees: it is monotonic (never bounces back out on a late
+    // frame) and reset-per-connection (see startMatch()), so an eliminated
+    // player always sees the same ring the fighters are playing against and
+    // never a stale one from a previous match. A malformed/stale frame is
+    // ignored by the tracker itself; nothing here can move the boundary
+    // outwards. See [[Spectator Safe-Zone Boundary Sync]].
+    this.spectatorArena.ingest({
+      tick: snap.tick,
+      aliveCount: snap.arena.aliveCount,
+      minX: fx.toFloat(snap.arena.blastMinX),
+      maxX: fx.toFloat(snap.arena.blastMaxX),
+      minY: fx.toFloat(snap.arena.blastMinY),
+      maxY: fx.toFloat(snap.arena.blastMaxY),
+    });
 
     const previousSnapState = this.currSnapState;
     const previousSnapAt = this.currSnapAt;
@@ -1169,6 +1214,28 @@ export class NetMatch {
     return this.matchSettings;
   }
 
+  /** Latest decoded fighters (one per slot), for the snapshot-backed
+   * spectator adapter. Read-only view of `latestFighters`, which
+   * handleBinary already rebuilds from each applied snapshot. Empty before
+   * the first snapshot of a match. */
+  latestFighterSnapshots(): readonly FighterSnapshot[] {
+    return this.latestFighters;
+  }
+
+  /** Authoritative safe-zone boundary from the latest snapshot since the
+   * last startMatch(), or null before then. This is the same rect the
+   * server stamped into the snapshot (monotonic-tightened, never bounced
+   * back out); the spectator camera frames against it. */
+  spectatorArenaBounds(): LiveArenaBounds | null {
+    return this.spectatorArena.bounds();
+  }
+
+  /** Fighters still in the match, from the latest snapshot's arena sample,
+   * or null before the first snapshot. */
+  spectatorAliveCount(): number | null {
+    return this.spectatorArena.aliveCount();
+  }
+
   /** Sim ticks elapsed in this match, for a live countdown clock (see
    * timed-brawl.ts's ticksRemaining/formatClock). Mirrors localTick, which
    * this class already advances once per confirmed local tick. */
@@ -1204,14 +1271,28 @@ export class NetMatch {
 
   private render(): void {
     if (!this.localSim || !this.renderSim) return;
-    // Engagement telemetry only (see docs/MEASUREMENT.md) -- client frame
-    // time between rAF-driven render() calls. Presentation/reporting
-    // only; never read by tick()'s sim advance.
+    // Engagement telemetry only (see docs/MEASUREMENT.md): client frame time
+    // between rAF-driven render() calls. Presentation/reporting only, never
+    // read by tick()'s sim advance, and deliberately recorded before the
+    // spectator guard below so a client holding its first paint is still
+    // measured.
     const nowMs = performance.now();
     const frameDeltaMs = this.lastRenderAtMs !== null ? nowMs - this.lastRenderAtMs : null;
     if (frameDeltaMs !== null) this.frameTimeTracker.record(frameDeltaMs, document.hidden);
     this.lastRenderAtMs = nowMs;
     this.checkSnapshotStall();
+    // Spectators must rebuild the boundary from the latest authoritative
+    // snapshot before painting anything: until the first snapshot of this
+    // connection has arrived (startMatch clears currSnapState and the
+    // spectator tracker), the only rects available are the freshly-built
+    // sim's initial full-arena rect, and painting against that would show
+    // one or more frames of a wrong, pre-shrink boundary right after a
+    // reconnect or a mid-match spectate join. Holding the frame until the
+    // rebuilt boundary exists is what makes the first painted frame correct.
+    // Live players are unaffected (their own prediction/initial rect path is
+    // unchanged) -- this only ever short-circuits a client that has no
+    // fighter of its own to paint from local state anyway.
+    if (this.spectating && this.currSnapState === null) return;
     const fighters: RenderFighterState[] = new Array(this.numFighters);
 
     // Remote fighters: interpolate between the last two received snapshots.
@@ -1311,18 +1392,34 @@ export class NetMatch {
       localPlayerIndex: !this.spectating && this.mySlot >= 0 ? this.mySlot : undefined,
       names: this.names,
       crownSlot: this.renderSim.getCrownHolder(),
-      liveArenaBounds: currentArenaBounds(this.renderSim.getCurrentBlastRect()),
+      // Draw the boundary from the same authoritative sample the sim uses
+      // (spectatorArena, ingested from every snapshot's header) rather than
+      // from renderSim's own blast words -- those are only as fresh as the
+      // last whole state buffer and, for a spectator, only updated at the
+      // reduced snapshot rate. The tracker also guarantees the drawn ring
+      // never bounces back out on a late frame. Falls back to the sim's own
+      // current rect only before the first snapshot has been applied.
+      liveArenaBounds: this.spectatorArena.bounds() ?? currentArenaBounds(this.renderSim.getCurrentBlastRect()),
       previewArenaBounds: previewArenaBounds(
         this.renderSim.getArena(),
         this.currSnapTick,
-        fighters.filter((f) => !f.eliminated).length,
+        this.spectatorArena.aliveCount() ?? fighters.filter((f) => !f.eliminated).length,
         this.numFighters,
         this.renderSim.getMatchSettings(),
       ),
     };
     this.pendingHitEffects = [];
     this.pendingEliminationEffects = [];
-    this.renderer.render(frame);
+    // Let main.ts take over the camera when this client is spectating (an
+    // eliminated player, or a ?watch= link). The hook receives the finished
+    // frame -- already carrying the authoritative liveArenaBounds above --
+    // and returns a replacement with a cameraOverride; without a hook (or
+    // when not spectating) the renderer frames the match itself exactly as
+    // before. This is the only path by which spectate policy reaches the
+    // renderer: NetMatch stays a dumb painter of whatever the app layer
+    // hands it, same contract as Match's transformFrame.
+    const renderedFrame = this.events.transformFrame ? this.events.transformFrame(frame) : frame;
+    this.renderer.render(renderedFrame);
     // Slow-frame attribution (2026-09-15, see docs/MEASUREMENT.md
     // "Slow-frame attribution"): a single comparison on the hot path --
     // the more expensive counter reads below only ever run on frames
