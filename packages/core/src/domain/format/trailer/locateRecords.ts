@@ -1,8 +1,9 @@
 import { RecordHeader } from './RecordHeader';
-import { parseRecordIndex } from './parseRecordIndex';
+import { parseIndexSlots } from './parseRecordIndex';
+import type { LocatedRecords, RecordDiscovery } from './RecordDiscovery';
 import type { RecordLocation } from './RecordLocation';
 import type { TrailerLayout } from './TrailerLayout';
-import { RECORD_HEADER_SIZE, RecordType, TRAILER_FOOTER_SIZE } from '../constants';
+import { INDEX_SLOT_SIZE, RECORD_HEADER_SIZE, RecordType, TRAILER_FOOTER_SIZE } from '../constants';
 import type { RandomAccessSource } from '../../../ports/RandomAccessSource';
 import { ByteRange } from '../../../shared/binary/ByteRange';
 import { GyroViewError } from '../../../shared/errors/GyroViewError';
@@ -11,11 +12,16 @@ import { GyroViewError } from '../../../shared/errors/GyroViewError';
  * Finds every record payload. Newer firmware writes an index record before the footer and pads
  * records to aligned offsets; older firmware writes records back to back, which can only be
  * walked backwards from the footer. The header before the footer tells which case applies.
+ *
+ * A damaged index degrades rather than failing the whole file: slots whose records lie past the
+ * index are dropped, and an index unusable as a whole (a length that is not whole slots, or an
+ * index running before the payload) is abandoned for the backward walk. The discovery says which
+ * path ran and what it gave up, so a caller warns.
  */
 export function locateRecords(
   source: RandomAccessSource,
   layout: TrailerLayout,
-): Promise<readonly RecordLocation[]> {
+): Promise<LocatedRecords> {
   return layout.lastHeader.id === RecordType.Index
     ? locateThroughIndex(source, layout)
     : locateByWalkingBackwards(source, layout);
@@ -24,41 +30,77 @@ export function locateRecords(
 async function locateThroughIndex(
   source: RandomAccessSource,
   layout: TrailerLayout,
-): Promise<readonly RecordLocation[]> {
-  const indexEnd = layout.fileSize - TRAILER_FOOTER_SIZE - RECORD_HEADER_SIZE;
-  const indexOffset = indexEnd - layout.lastHeader.payloadSize;
-  // Checked before reading: a damaged size would otherwise read gigabytes into memory.
-  ensureNotBeforePayloadStart(indexOffset, layout.lastHeader, layout.payloadStart);
-  const indexRange = ByteRange.of(indexOffset, layout.lastHeader.payloadSize);
-  const records = parseRecordIndex(await source.read(indexRange), layout.payloadStart);
-  for (const record of records) ensureBeforeIndex(record, indexRange.offset);
-  return records;
+): Promise<LocatedRecords> {
+  const indexOffset = indexOffsetOf(layout);
+  const unusedIndexReason = indexProblemOf(indexOffset, layout);
+  return unusedIndexReason === undefined
+    ? throughIndex(source, layout, ByteRange.of(indexOffset, layout.lastHeader.payloadSize))
+    : locateByWalkingBackwards(source, layout, { reason: unusedIndexReason });
+}
+
+function indexOffsetOf(layout: TrailerLayout): number {
+  return layout.fileSize - TRAILER_FOOTER_SIZE - RECORD_HEADER_SIZE - layout.lastHeader.payloadSize;
 }
 
 /**
- * The index counts every offset from the payload start, so only a record's end can stray: past
- * the index, into the footer or beyond the file.
+ * Why the index cannot be read as it stands, if it cannot: the bytes it claims start before the
+ * payload, or its size is not whole slots. Checked before reading, so a damaged size cannot read
+ * gigabytes into memory.
  */
-function ensureBeforeIndex(record: RecordLocation, indexStart: number): void {
-  if (record.payload.end > indexStart) {
-    throw new GyroViewError(
-      'invalid-trailer',
-      `record ${record.id} at ${record.payload.offset}+${record.payload.length} lies outside the trailer`,
+function indexProblemOf(indexOffset: number, layout: TrailerLayout): string | undefined {
+  const { payloadSize } = layout.lastHeader;
+  if (indexOffset < layout.payloadStart) {
+    return (
+      `the index record (${payloadSize} bytes) starts at ${indexOffset}, ` +
+      `before the trailer payload at ${layout.payloadStart}`
     );
   }
+  return payloadSize % INDEX_SLOT_SIZE === 0
+    ? undefined
+    : `the index record is ${payloadSize} bytes, not a whole number of ${INDEX_SLOT_SIZE}-byte slots`;
 }
 
+async function throughIndex(
+  source: RandomAccessSource,
+  layout: TrailerLayout,
+  indexRange: ByteRange,
+): Promise<LocatedRecords> {
+  const slots = parseIndexSlots(
+    await source.read(indexRange),
+    layout.payloadStart,
+    indexRange.offset,
+  );
+  const discovery: RecordDiscovery = {
+    locator: 'index',
+    discardedIds: slots.discardedIds,
+  };
+  return { records: slots.records, discovery };
+}
+
+interface WalkFallback {
+  /**
+   * Why the index was abandoned for the walk.
+   */
+  readonly reason: string;
+}
+
+/**
+ * Walks the records backwards from before the footer. A walk that replaces an unusable index
+ * starts where the index's payload starts: the index header is read and skipped whole, so the
+ * walk meets the last record's header rather than the index's bytes.
+ */
 async function locateByWalkingBackwards(
   source: RandomAccessSource,
   layout: TrailerLayout,
-): Promise<readonly RecordLocation[]> {
-  const records: RecordLocation[] = [];
+  fallback?: WalkFallback,
+): Promise<LocatedRecords> {
   const chunks = new BackwardChunks(source, layout.payloadStart);
-  let recordEnd = layout.fileSize - TRAILER_FOOTER_SIZE;
+  let recordEnd = await walkStart(layout, fallback, chunks);
+  const records: RecordLocation[] = [];
   while (recordEnd > layout.payloadStart) {
     const header = RecordHeader.parse(await chunks.bytesEndingAt(recordEnd, RECORD_HEADER_SIZE));
     const payloadOffset = recordEnd - RECORD_HEADER_SIZE - header.payloadSize;
-    ensureNotBeforePayloadStart(payloadOffset, header, layout.payloadStart);
+    ensureRecordFits(payloadOffset, header, layout.payloadStart);
     records.push({
       id: header.id,
       format: header.format,
@@ -66,7 +108,36 @@ async function locateByWalkingBackwards(
     });
     recordEnd = payloadOffset;
   }
-  return records.toReversed();
+  return { records: records.toReversed(), discovery: discoveryOfWalk(fallback) };
+}
+
+/**
+ * Where the backward walk of the records begins: the footer's start when the trailer carries no
+ * index, or, when the walk replaces an unusable index, the index's payload start. The index
+ * header is read through the same chunked reader and its declared size skipped whole, so the walk
+ * meets the last record's header rather than the index's bytes. A size that would start before
+ * the payload is refused as non-contiguous.
+ */
+async function walkStart(
+  layout: TrailerLayout,
+  fallback: WalkFallback | undefined,
+  chunks: BackwardChunks,
+): Promise<number> {
+  const footerStart = layout.fileSize - TRAILER_FOOTER_SIZE;
+  if (fallback === undefined) return footerStart;
+  const header = RecordHeader.parse(await chunks.bytesEndingAt(footerStart, RECORD_HEADER_SIZE));
+  const indexStart = footerStart - RECORD_HEADER_SIZE - header.payloadSize;
+  ensureRecordFits(indexStart, header, layout.payloadStart);
+  return indexStart;
+}
+
+/**
+ * What the walk found: whether it replaced an index, and why. The walk has no slots to drop.
+ */
+function discoveryOfWalk(fallback: WalkFallback | undefined): RecordDiscovery {
+  return fallback === undefined
+    ? { locator: 'walk', discardedIds: [] }
+    : { locator: 'walk', discardedIds: [], unusedIndexReason: fallback.reason };
 }
 
 /**
@@ -107,11 +178,7 @@ class BackwardChunks {
   }
 }
 
-function ensureNotBeforePayloadStart(
-  payloadOffset: number,
-  header: RecordHeader,
-  payloadStart: number,
-): void {
+function ensureRecordFits(payloadOffset: number, header: RecordHeader, payloadStart: number): void {
   if (payloadOffset < payloadStart) {
     throw new GyroViewError(
       'invalid-trailer',

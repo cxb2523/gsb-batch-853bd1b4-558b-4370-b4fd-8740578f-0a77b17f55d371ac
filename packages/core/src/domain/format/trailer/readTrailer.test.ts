@@ -8,6 +8,7 @@ import {
   FOOTER_VERSION_OFFSET,
   INDEX_SLOT_OFFSET_OFFSET,
   INDEX_SLOT_SIZE,
+  INDEX_SLOT_SIZE_OFFSET,
   InfoRecordFormat,
   RECORD_HEADER_SIZE,
   RECORD_HEADER_SIZE_OFFSET,
@@ -112,7 +113,7 @@ describe('readTrailer with synthetic layouts', () => {
     expect(trailer.locationOf(RecordType.Info)?.payload.offset).toBe(file.payloadStart);
   });
 
-  it('rejects an index slot pointing outside the trailer', async () => {
+  it('drops an index slot pointing outside the trailer, keeping the other records', async () => {
     const file = syntheticRecords().buildIndexed({ alignment: 4096 });
     const indexStart =
       file.bytes.byteLength - TRAILER_FOOTER_SIZE - RECORD_HEADER_SIZE - file.indexSize;
@@ -122,16 +123,16 @@ describe('readTrailer with synthetic layouts', () => {
       file.bytes.byteLength,
       true,
     );
-    const expectedError = {
-      code: 'invalid-trailer',
-      message: expect.stringContaining('outside the trailer') as string,
-    };
-    await expect(readTrailer(new InMemoryRandomAccessSource(file.bytes))).rejects.toMatchObject(
-      expectedError,
+    const trailer = await readTrailer(new InMemoryRandomAccessSource(file.bytes));
+    expect(trailer.locationOf(RecordType.Info)).toBeUndefined();
+    expect(trailer.locationOf(RecordType.Gyro)?.payload.length).toBe(GYRO_PAYLOAD.byteLength);
+    expect(trailer.locationOf(RecordType.Exposure)?.payload.length).toBe(
+      EXPOSURE_PAYLOAD.byteLength,
     );
+    expect(trailer.discovery).toEqual({ locator: 'index', discardedIds: [RecordType.Info] });
   });
 
-  it('rejects an index record whose size runs past the trailer start, reading none of it', async () => {
+  it('walks the headers when the index size runs past the trailer start, reading no index bytes', async () => {
     const file = syntheticRecords().buildIndexed({ alignment: 4096 });
     const indexHeader = file.bytes.byteLength - TRAILER_FOOTER_SIZE - RECORD_HEADER_SIZE;
     new DataView(file.bytes.buffer, file.bytes.byteOffset).setUint32(
@@ -139,8 +140,34 @@ describe('readTrailer with synthetic layouts', () => {
       0xff_ff_ff_ff,
       true,
     );
+    // The declared size points the index before the payload; the walk starts there instead and
+    // the record headers behind it are not contiguous, so the trailer is refused.
     await expect(readTrailer(new InMemoryRandomAccessSource(file.bytes))).rejects.toMatchObject({
       code: 'invalid-trailer',
+    });
+  });
+
+  it('keeps the other records when one index slot is damaged, naming what it dropped', async () => {
+    const file = syntheticRecords().buildIndexed({
+      alignment: 4096,
+      damageSlot: (slot, view) => {
+        if (slot.id === RecordType.Gyro) {
+          // A length that swallows the index and the footer: the record lies outside the trailer.
+          view.setUint32(slot.indexOffset + INDEX_SLOT_SIZE_OFFSET, 0xff_ff_ff_ff, true);
+        }
+      },
+    });
+    const trailer = await readTrailer(new InMemoryRandomAccessSource(file.bytes));
+    expect(trailer.locationOf(RecordType.Gyro)).toBeUndefined();
+    expect(trailer.locationOf(RecordType.Info)?.payload.offset).toBe(
+      file.records.find((record) => record.id === RecordType.Info)?.offset,
+    );
+    expect(trailer.locationOf(RecordType.Exposure)?.payload.length).toBe(
+      EXPOSURE_PAYLOAD.byteLength,
+    );
+    expect(trailer.discovery).toEqual({
+      locator: 'index',
+      discardedIds: [RecordType.Gyro],
     });
   });
 
@@ -159,6 +186,36 @@ describe('readTrailer with synthetic layouts', () => {
         payload: { offset: expected.offset, length: expected.size },
       });
     }
+    expect(trailer.discovery).toEqual({ locator: 'walk', discardedIds: [] });
+  });
+
+  it('walks when the index is not a whole number of slots, naming the reason', async () => {
+    const file = syntheticRecords().buildContiguousWithIndex({ indexPadding: 3 });
+    const trailer = await readTrailer(new InMemoryRandomAccessSource(file.bytes));
+    for (const expected of file.records) {
+      expect(trailer.locationOf(expected.id)?.payload).toMatchObject({
+        offset: expected.offset,
+        length: expected.size,
+      });
+    }
+    expect(trailer.discovery.locator).toBe('walk');
+    expect(trailer.discovery.unusedIndexReason).toContain('whole number of');
+    expect(trailer.discovery.discardedIds).toEqual([]);
+  });
+
+  it('walks a bare trailer in one chunk read after the tail, reusing the chunked reader', async () => {
+    const file = syntheticRecords().buildContiguousWithIndex({ indexPadding: 3 });
+    const source = new SparseRandomAccessSource(file.bytes.byteLength).place(0, file.bytes);
+    await readTrailer(source);
+    // The tail read, then the walk's chunks — never one read per record.
+    expect(source.reads.length).toBeLessThan(file.records.length + 2);
+  });
+
+  it('keeps the two-read round trip when the index is intact', async () => {
+    const file = syntheticRecords().buildIndexed({ alignment: 4096 });
+    const source = new SparseRandomAccessSource(file.bytes.byteLength).place(0, file.bytes);
+    await readTrailer(source);
+    expect(source.reads).toHaveLength(2);
   });
 
   it('walks the headers of a bare trailer in one read after the tail', async () => {

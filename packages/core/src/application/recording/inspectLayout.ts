@@ -6,6 +6,7 @@ import {
 } from '../../domain/format/boxes/BoxLayout';
 import { scanBoxes } from '../../domain/format/boxes/scanBoxes';
 import type { RecordLocation } from '../../domain/format/trailer/RecordLocation';
+import type { RecordDiscovery } from '../../domain/format/trailer/RecordDiscovery';
 import { readTrailer } from '../../domain/format/trailer/readTrailer';
 
 /**
@@ -22,6 +23,10 @@ export interface RecordingLayout {
    * Every record the trailer lists, by id.
    */
   readonly records: readonly RecordLocation[];
+  /**
+   * How the records were located, and what a damaged index cost.
+   */
+  readonly recordDiscovery: RecordDiscovery;
 }
 
 /**
@@ -40,5 +45,6 @@ export async function inspectLayout(source: RandomAccessSource): Promise<Recordi
     trailerVersion: trailer.footer.version,
     trailerPayloadStart: trailer.payloadStart,
     records: trailer.records.toSorted((left, right) => left.id - right.id),
+    recordDiscovery: trailer.discovery,
   };
 }

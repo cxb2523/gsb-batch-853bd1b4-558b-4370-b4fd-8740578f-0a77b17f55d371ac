@@ -88,6 +88,14 @@ start`; slot k describes record type k, so the index holds as many slots as its 
   `test/fixtures/thirdparty/insta360py`): no index; walk headers backwards from EOF-78 until the
   payload start.
 
+A damaged index degrades rather than failing the file: a slot whose offset or size points the
+record outside the trailer (its end past the index) is dropped, the rest kept; an index unusable
+as a whole (its length not a whole number of slots, or its bytes starting before the payload) is
+abandoned for the backward walk, which reads the index header and skips the bytes it declares so
+it lands on the last record's header. The walk refuses a record that runs past the payload start,
+as for any contiguous trailer. `readTrailer`'s `Trailer.discovery` reports which locator ran and
+which record ids the damage dropped.
+
 Record ids seen or documented: 1 info, 2 thumbnail, 3 gyro, 4 exposure, 5 thumbnail extended,
 6 per-frame timestamps, 7 GPS, 0x09 0x0a 0x0b 0x0c 0x16 0x1b 0x1c 0x1d (X5, purpose unknown),
 0x34 and 0x36 (X6: 16-byte entries `u64 capture timestamp µs, f64 exposure s` at 25 Hz, likely

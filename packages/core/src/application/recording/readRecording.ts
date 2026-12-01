@@ -21,6 +21,7 @@ export async function readRecording(source: RandomAccessSource): Promise<Recordi
   return {
     info,
     calibration: selectCalibration(info.calibration),
+    recordDiscovery: trailer.discovery,
     listsExposureRecord: records.listsExposure,
     captureClock: async (frameDuration?: Seconds): Promise<CaptureClock | undefined> => {
       const origin = await records.firstFrameCaptureTime(frameDuration);

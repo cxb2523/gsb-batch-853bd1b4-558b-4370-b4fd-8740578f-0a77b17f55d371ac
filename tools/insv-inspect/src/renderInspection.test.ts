@@ -27,6 +27,8 @@ const inspection: Inspection = {
   trailerVersion: 3,
   payloadStart: 1008,
   records: [{ id: 1, format: 1, offset: 1008, size: 100 }],
+  recordDiscovery: { locator: 'index', discardedIds: [] },
+  recordWarnings: [],
   info: {
     serialNumber: 'SERIAL',
     model: 'Insta360 X5',
@@ -81,6 +83,26 @@ describe('renderInspection', () => {
   it('lists boxes and records with hexadecimal ids', () => {
     expect(report).toContain('  inst  offset');
     expect(report).toContain('0x01   1');
+    expect(report).toContain('Locator: index record');
+  });
+
+  it('says when a damaged index forced a walk, and which slots it dropped', () => {
+    const walked = renderInspection({
+      ...inspection,
+      recordDiscovery: {
+        locator: 'walk',
+        discardedIds: [3],
+        unusedIndexReason: 'the index record is 313 bytes, not whole slots',
+      },
+      recordWarnings: ['the trailer index could not be used; records were found by walking'],
+    });
+    expect(walked).toContain('Locator: backward walk of record headers');
+    expect(walked).toContain('index unusable: the index record is 313 bytes');
+    const dropped = renderInspection({
+      ...inspection,
+      recordDiscovery: { locator: 'index', discardedIds: [3, 4] },
+    });
+    expect(dropped).toContain('dropped damaged slots: 0x03, 0x04');
   });
 
   it('summarises calibration with warnings', () => {

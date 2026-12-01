@@ -2,8 +2,8 @@ import { locateRecords } from './locateRecords';
 import { RecordHeader } from './RecordHeader';
 import { Trailer } from './Trailer';
 import { TrailerFooter } from './TrailerFooter';
+import type { LocatedRecords } from './RecordDiscovery';
 import type { TrailerLayout } from './TrailerLayout';
-import type { RecordLocation } from './RecordLocation';
 import { KNOWN_TRAILER_VERSION, RECORD_HEADER_SIZE, TRAILER_FOOTER_SIZE } from '../constants';
 import type { RandomAccessSource } from '../../../ports/RandomAccessSource';
 import { ByteRange } from '../../../shared/binary/ByteRange';
@@ -29,13 +29,14 @@ export async function readTrailer(source: RandomAccessSource, fileSize: number):
 }
 
 /**
- * The records the trailer lists. A footer of another version than every camera seen writes is
- * read as theirs; when that fails, the failure names the version, its likelier cause.
+ * The records the trailer lists, with how they were found. A footer of another version than
+ * every camera seen writes is read as theirs; when that fails, the failure names the version, its
+ * likelier cause.
  */
 async function recordsOf(
   source: RandomAccessSource,
   layout: TrailerLayout,
-): Promise<readonly RecordLocation[]> {
+): Promise<LocatedRecords> {
   try {
     return await locateRecords(source, layout);
   } catch (error) {

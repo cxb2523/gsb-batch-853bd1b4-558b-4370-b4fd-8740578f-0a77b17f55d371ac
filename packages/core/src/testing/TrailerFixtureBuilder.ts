@@ -49,6 +49,30 @@ export interface IndexedLayoutOptions {
    * Newer firmware wraps the whole trailer in an `inst` box whose header precedes the payload.
    */
   readonly wrapInInstBox?: boolean;
+  /**
+   * Rewrites each index slot after it is built, for a test that damages one slot's offset or size
+   * to past what the trailer holds, exercising a degraded read that keeps the other records.
+   */
+  readonly damageSlot?: (slot: SlotReference, view: DataView) => void;
+}
+
+export interface ContiguousIndexOptions {
+  /**
+   * Bytes appended to the index after its slots, so its real length is no longer a whole number
+   * of {@link INDEX_SLOT_SIZE}-byte slots. Its header declares that true length, so the index is
+   * refused as malformed while a backward walk that skips the declared bytes still lands on the
+   * last record's header and reads every record.
+   */
+  readonly indexPadding?: number;
+}
+
+/**
+ * One index slot as a test that damages it sees it: which record it describes and its bytes'
+ * offset within the index.
+ */
+export interface SlotReference {
+  readonly id: number;
+  readonly indexOffset: number;
 }
 
 /**
@@ -111,6 +135,7 @@ export class TrailerFixtureBuilder {
       cursor = aligned + record.payload.byteLength;
     }
     const index = encodeIndex(expected, payloadStart);
+    if (options.damageSlot) damageIndex(index, expected, options.damageSlot);
     parts.push(
       index,
       encodeHeader({ id: RecordType.Index, format: DEFAULT_FORMAT, payload: index }),
@@ -121,6 +146,36 @@ export class TrailerFixtureBuilder {
     const trailer = options.wrapInInstBox ? encodeBox(BoxType.Insta360Trailer, payload) : payload;
     return {
       bytes: concatenated([this.prefix, trailer]),
+      payloadStart,
+      records: expected,
+      indexSize: index.byteLength,
+    };
+  }
+
+  /**
+   * Records back to back, each with its header, followed by an index record: the file a camera or
+   * bad copy leaves when its index is unusable but its records are whole, which the backward walk
+   * then recovers. With padding the index's real length is not whole slots, so it is refused; its
+   * header still declares the true length, so the walk skips it whole and meets the last record's
+   * header. The index carries no location the records' own headers do not already give, so the
+   * walk finds the same records the index would have.
+   */
+  public buildContiguousWithIndex(options: ContiguousIndexOptions): BuiltTrailerFile {
+    const payloadStart = this.prefix.byteLength;
+    const parts: Uint8Array[] = [];
+    const expected: ExpectedRecord[] = [];
+    let cursor = payloadStart;
+    for (const record of this.records) {
+      expected.push(this.describe(record, cursor));
+      parts.push(record.payload, encodeHeader(record));
+      cursor += record.payload.byteLength + RECORD_HEADER_SIZE;
+    }
+    const index = padIndex(encodeIndex(expected, payloadStart), options.indexPadding ?? 0);
+    parts.push(index, encodeIndexHeader(index.byteLength));
+    cursor += index.byteLength + RECORD_HEADER_SIZE;
+    parts.push(encodeFooter(cursor - payloadStart + TRAILER_FOOTER_SIZE));
+    return {
+      bytes: concatenated([this.prefix, ...parts]),
       payloadStart,
       records: expected,
       indexSize: index.byteLength,
@@ -143,6 +198,19 @@ function encodeHeader(record: FixtureRecordSpec): Uint8Array {
   view.setUint8(RECORD_HEADER_FORMAT_OFFSET, record.format ?? DEFAULT_FORMAT);
   view.setUint8(RECORD_HEADER_ID_OFFSET, record.id);
   view.setUint32(RECORD_HEADER_SIZE_OFFSET, record.payload.byteLength, IS_LITTLE_ENDIAN);
+  return header;
+}
+
+/**
+ * The header that follows the index record's bytes: id 0, the index format, and the size its
+ * payload claims.
+ */
+function encodeIndexHeader(declaredSize: number): Uint8Array {
+  const header = new Uint8Array(RECORD_HEADER_SIZE);
+  const view = new DataView(header.buffer);
+  view.setUint8(RECORD_HEADER_FORMAT_OFFSET, DEFAULT_FORMAT);
+  view.setUint8(RECORD_HEADER_ID_OFFSET, RecordType.Index);
+  view.setUint32(RECORD_HEADER_SIZE_OFFSET, declaredSize, IS_LITTLE_ENDIAN);
   return header;
 }
 
@@ -172,6 +240,25 @@ function indexSlotCountOf(records: readonly ExpectedRecord[]): number {
   return Math.max(SMALLEST_INDEX_SLOT_COUNT, ...records.map((record) => record.id + 1));
 }
 
+function damageIndex(
+  index: Uint8Array,
+  records: readonly ExpectedRecord[],
+  damageSlot: (slot: SlotReference, view: DataView) => void,
+): void {
+  const view = new DataView(index.buffer);
+  for (const record of records) {
+    const indexOffset = record.id * INDEX_SLOT_SIZE;
+    damageSlot({ id: record.id, indexOffset }, view);
+  }
+}
+
 function alignUp(value: number, alignment: number): number {
   return Math.ceil(value / alignment) * alignment;
+}
+
+function padIndex(index: Uint8Array, padding: number): Uint8Array {
+  if (padding === 0) return index;
+  const padded = new Uint8Array(index.byteLength + padding);
+  padded.set(index);
+  return padded;
 }

@@ -10,6 +10,7 @@ import type {
   UnreadableGyro,
 } from './RecordingInspection';
 import type { ParsedGyroRecord } from '../../domain/format/records/gyro/parseGyroRecord';
+import { recordDiscoveryWarningsOf } from '../../domain/format/trailer/RecordDiscovery';
 import type { ExposureRecord } from '../../domain/motion/exposure/ExposureRecord';
 import type { RandomAccessSource } from '../../ports/RandomAccessSource';
 import { hasErrorCode, messageOf } from '../../shared/errors/GyroViewError';
@@ -30,6 +31,7 @@ export async function inspectRecording(source: RandomAccessSource): Promise<Reco
   const exposure = await exposureOf(recording, gyro);
   return {
     ...summarizeStructure(layout),
+    ...recordDiscoveryOf(layout),
     info: recording.info,
     calibration: summarizeCalibration(recording),
     calibrationWarnings: recording.calibration.warnings,
@@ -60,6 +62,19 @@ function summarizeStructure(layout: RecordingLayout): StructureSummary {
       offset: record.payload.offset,
       size: record.payload.length,
     })),
+  };
+}
+
+/**
+ * What locating the records worked around, in words: a degraded index read is not an error, so
+ * an inspect shows the notes instead.
+ */
+function recordDiscoveryOf(
+  layout: RecordingLayout,
+): Pick<RecordingInspection, 'recordDiscovery' | 'recordWarnings'> {
+  return {
+    recordDiscovery: layout.recordDiscovery,
+    recordWarnings: recordDiscoveryWarningsOf(layout.recordDiscovery),
   };
 }
 

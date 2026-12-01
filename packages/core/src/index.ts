@@ -16,6 +16,8 @@ export type {
   UnreadExposure,
 } from './application/recording/RecordingInspection';
 export type { Recording } from './application/recording/Recording';
+export { recordDiscoveryWarningsOf } from './domain/format/trailer/RecordDiscovery';
+
 export { timeRecording, type RecordingTiming } from './application/recording/timeRecording';
 export type { MotionSetup } from './application/recording/motionOf';
 export { locateOtherLensFile } from './application/recording/locateOtherLensFile';

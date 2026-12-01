@@ -4,6 +4,7 @@ import {
   ensureInvariant,
   lensFrameOrder,
   logEncodingOf,
+  recordDiscoveryWarningsOf,
   RecordingBuffer,
   startFileDownload,
   timeRecording,
@@ -127,13 +128,25 @@ function assemble(
     soundSegments:
       sound && ((): AudioSegmentSource => packager.segmentsOf(sound.samples, sound.configuration)),
     metadata: metadataOf(parts, duration, sound !== undefined),
-    warnings: [...timing.warnings, ...display.warnings],
+    warnings: warningsOf(parts, display),
     readAhead: (): void => {
       for (const file of files) file.download.startReadingAhead();
     },
     buffer: new RecordingBuffer(files.map((file) => file.download)),
     dispose: disposables.toDisposer(),
   };
+}
+
+/**
+ * What the opening worked around: a degraded trailer index, and what the timing and colour
+ * resolutions could not do. Shown as `recording-degraded` warnings.
+ */
+function warningsOf(parts: AssemblyParts, display: DisplayConversionChoice): readonly string[] {
+  return [
+    ...recordDiscoveryWarningsOf(parts.read.recording.recordDiscovery),
+    ...parts.timing.warnings,
+    ...display.warnings,
+  ];
 }
 
 /**

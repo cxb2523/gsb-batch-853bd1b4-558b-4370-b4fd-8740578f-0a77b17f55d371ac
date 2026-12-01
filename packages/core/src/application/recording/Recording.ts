@@ -1,6 +1,7 @@
 import type { CalibrationChoice } from '../../domain/format/calibration/selectCalibration';
 import type { RecordingInfo } from '../../domain/format/info/RecordingInfo';
 import type { ParsedGyroRecord } from '../../domain/format/records/gyro/parseGyroRecord';
+import type { RecordDiscovery } from '../../domain/format/trailer/RecordDiscovery';
 import type { ExposureRecord } from '../../domain/motion/exposure/ExposureRecord';
 import type { CaptureClock } from '../../domain/motion/timing/CaptureClock';
 import type { Seconds } from '../../shared/units/time';
@@ -12,6 +13,11 @@ import type { Seconds } from '../../shared/units/time';
 export interface Recording {
   readonly info: RecordingInfo;
   readonly calibration: CalibrationChoice;
+  /**
+   * How the trailer's records were located: through its index, or by walking its headers when
+   * the index was unusable, and which index slots damage forced it to drop.
+   */
+  readonly recordDiscovery: RecordDiscovery;
   /**
    * Whether the camera wrote an exposure record, whether or not it reads: what tells a damaged
    * record from none.

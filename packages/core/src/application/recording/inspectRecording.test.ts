@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { inspectRecording } from './inspectRecording';
-import { RecordType } from '../../domain/format/constants';
+import { INDEX_SLOT_SIZE_OFFSET, RecordType } from '../../domain/format/constants';
 import { GYRO_LAYOUT_PROBE_SIZE } from '../../domain/format/records/gyro/parseGyroRecord';
 import { InMemoryRandomAccessSource } from '../../testing/InMemoryRandomAccessSource';
 import { minimalInfoRecord } from '../../testing/minimalInfoRecord';
@@ -48,5 +48,32 @@ describe('inspectRecording', () => {
   it('has no gyro summary for a recording without a gyro record', async () => {
     const inspection = await inspectOffice({ hasGyro: false });
     expect(inspection.gyro).toBeUndefined();
+  });
+
+  it('reports an index read cleanly as having no record warnings', async () => {
+    const inspection = await inspectOffice();
+    expect(inspection.recordDiscovery).toEqual({ locator: 'walk', discardedIds: [] });
+    expect(inspection.recordWarnings).toEqual([]);
+  });
+
+  it('reports the walk it fell back to, and the slots it dropped, as warnings', async () => {
+    const file = officeRecords().buildIndexed({
+      alignment: 4096,
+      damageSlot: (slot, view) => {
+        if (slot.id === RecordType.Gyro)
+          view.setUint32(slot.indexOffset + INDEX_SLOT_SIZE_OFFSET, 0xff_ff_ff_ff, true);
+      },
+    });
+    const inspection = await inspectRecording(new InMemoryRandomAccessSource(file.bytes));
+    expect(inspection.recordDiscovery.locator).toBe('index');
+    expect(inspection.recordDiscovery.discardedIds).toEqual([RecordType.Gyro]);
+    expect(inspection.recordWarnings).toEqual([
+      'damaged trailer index slots were dropped for record 0x03',
+    ]);
+    expect(inspection.gyro).toBeUndefined();
+    expect(inspection.records.map((record) => record.id)).toEqual([
+      RecordType.Info,
+      RecordType.Exposure,
+    ]);
   });
 });

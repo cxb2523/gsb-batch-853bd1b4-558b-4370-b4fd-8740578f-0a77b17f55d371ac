@@ -139,7 +139,8 @@ Events, each a `CustomEvent` with its payload in `detail`, typed in `GyroViewEle
 | `error`                                               | `GyroViewError`           | The load or playback failed: `code`, `category` and `message` (see "When a recording cannot play").                  |
 
 A `warning`'s code says what the player worked around: `recording-degraded` for missing or
-damaged data such as no gyro or an unverified IMU frame, `no-sound` for a silent clock,
+damaged data such as no gyro or an unverified IMU frame, or a damaged trailer index whose records
+were found by walking their headers, `no-sound` for a silent clock,
 `autoplay-blocked`, `playback-failed` for a refused start or a seek bar position it could not
 show, `ignored-attribute` for a value it does not know, `refused-property` for a property set
 before the element was defined, `motion-look-refused` when the viewer or an iframe's `allow`

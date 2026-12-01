@@ -1,6 +1,7 @@
 import type { TrailerWrapper } from '../../domain/format/boxes/BoxLayout';
 import type { CalibrationVersion } from '../../domain/format/calibration/CalibrationVersion';
 import type { RecordingInfo } from '../../domain/format/info/RecordingInfo';
+import type { RecordDiscovery } from '../../domain/format/trailer/RecordDiscovery';
 
 /**
  * One top-level box of the file: its four-character type, where it starts and how long it is.
@@ -109,6 +110,15 @@ export interface RecordingInspection {
   readonly trailerVersion: number;
   readonly payloadStart: number;
   readonly records: readonly RecordSummary[];
+  /**
+   * How the records were located, and what a damaged trailer index cost: a site or a report
+   * shows {@link recordDiscoveryWarningsOf} so the user knows a file was read degraded.
+   */
+  readonly recordDiscovery: RecordDiscovery;
+  /**
+   * What locating the records worked around, in words: none when the index read cleanly.
+   */
+  readonly recordWarnings: readonly string[];
   readonly info: RecordingInfo;
   /**
    * Undefined when the recording carries no usable calibration string.

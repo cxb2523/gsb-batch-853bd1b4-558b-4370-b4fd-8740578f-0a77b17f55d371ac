@@ -1,3 +1,4 @@
+import type { LocatedRecords, RecordDiscovery } from './RecordDiscovery';
 import type { RecordLocation } from './RecordLocation';
 import type { TrailerFooter } from './TrailerFooter';
 
@@ -6,14 +7,16 @@ import type { TrailerFooter } from './TrailerFooter';
  * lie. Pure data; reading payloads is the caller's job because some are megabytes large.
  */
 export class Trailer {
+  public readonly discovery: RecordDiscovery;
   private readonly byId: ReadonlyMap<number, RecordLocation>;
 
   public constructor(
     public readonly footer: TrailerFooter,
     public readonly payloadStart: number,
-    records: readonly RecordLocation[],
+    located: LocatedRecords,
   ) {
-    this.byId = new Map(records.map((record) => [record.id, record]));
+    this.byId = new Map(located.records.map((record) => [record.id, record]));
+    this.discovery = located.discovery;
   }
 
   public get records(): readonly RecordLocation[] {

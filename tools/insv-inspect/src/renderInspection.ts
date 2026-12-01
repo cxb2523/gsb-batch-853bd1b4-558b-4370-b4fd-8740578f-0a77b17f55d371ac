@@ -45,13 +45,20 @@ function renderFile(inspection: Inspection): string[] {
 }
 
 function renderTrailer(inspection: Inspection): string[] {
+  const { locator, discardedIds, unusedIndexReason } = inspection.recordDiscovery;
   return [
     `Trailer: version ${inspection.trailerVersion}, ${inspection.trailerWrapper}, payload at ${inspection.payloadStart}`,
+    `Locator: ${locator === 'index' ? 'index record' : 'backward walk of record headers'}` +
+      (unusedIndexReason === undefined ? '' : ` (index unusable: ${unusedIndexReason})`) +
+      (discardedIds.length === 0
+        ? ''
+        : ` (dropped damaged slots: ${discardedIds.map((id) => hexId(id)).join(', ')})`),
     'Records (id format offset size):',
     ...inspection.records.map(
       (record) =>
         `  ${hexId(record.id).padEnd(ID_WIDTH)} ${record.format}  ${pad(record.offset)}  ${pad(record.size)}`,
     ),
+    ...inspection.recordWarnings.map((warning) => `  warning: ${warning}`),
   ];
 }
 
