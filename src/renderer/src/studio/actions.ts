@@ -13,6 +13,7 @@ import { clearHistory, takeRedo, takeUndo, withoutHistory } from './history'
 import { BUILTIN_PREFIX, builtinLabel } from './builtinSamples'
 import { writeDrumRows } from './drumtext'
 import { GROOVES } from './grooves'
+import { SampleLoadQueue } from './sample-loads'
 import { DRUM_KITS, SYNTH_PRESETS, cloneKit, clonePatch, newPattern, uid } from './presets'
 import { SONG_KEYS, pickSong, type SongData } from './song'
 import { dropSong, getSong, listSongs, putSong, renameSaved } from './songs'
@@ -958,6 +959,9 @@ export const factoryPatches = SYNTH_PRESETS
 // ---------- Drum kit design ----------
 
 export function updateDrumVoice(id: DrumVoiceId, patch: Partial<DrumVoice>): void {
+  // A sample swap, a clear, or a switch back to synthesis supersedes any
+  // decode still in flight for this pad, so a stale load can never re-attach.
+  if (patch.sample !== undefined && patch.sample !== get().kit.voices[id].sample) sampleLoads.cancel(id)
   const kit = cloneKit(get().kit)
   kit.voices[id] = { ...kit.voices[id], ...patch }
   studio.setKit(kit)
@@ -983,6 +987,8 @@ export function loadKit(kit: DrumKit): void {
 /** Paths whose audio the engine already holds, and decodes in flight (so a path is only read once). */
 const decodedSamples = new Set<string>()
 const pendingSamples = new Map<string, Promise<boolean>>()
+/** Per-pad generation tokens: only the most recent drop/switch on a pad may apply its result. */
+const sampleLoads = new SampleLoadQueue()
 
 function ensureSample(path: string): Promise<boolean> {
   if (decodedSamples.has(path)) return Promise.resolve(true)
@@ -1034,6 +1040,11 @@ const AUDIO_FILE = /\.(wav|aiff?|mp3|flac|ogg|m4a|aac)$/i
 /**
  * Put a sound on a drum pad (it replaces the synthesized sound until cleared):
  * a user file by absolute path, or a bundled one by its 'builtin:' path.
+ *
+ * The decode is asynchronous. A token taken before it starts is checked again
+ * after it resolves, so if the user dropped another file, cleared the pad, or
+ * switched back to synthesis in the meantime, the stale result is discarded
+ * and the last choice always wins.
  */
 export async function loadDrumSample(id: DrumVoiceId, path: string): Promise<void> {
   const name = builtinLabel(path) ?? path.split(/[\\/]/).pop() ?? 'sample'
@@ -1041,7 +1052,10 @@ export async function loadDrumSample(id: DrumVoiceId, path: string): Promise<voi
     showToast(`${name} isn't an audio file — drop a WAV, AIFF, MP3, FLAC, OGG or M4A`)
     return
   }
-  if (!(await ensureSample(path))) {
+  const token = sampleLoads.begin(id)
+  const ok = await ensureSample(path)
+  if (!sampleLoads.isCurrent(id, token)) return
+  if (!ok) {
     showToast(`Couldn't load ${name}`)
     return
   }

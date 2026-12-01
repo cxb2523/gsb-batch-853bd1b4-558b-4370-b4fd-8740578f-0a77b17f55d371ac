@@ -91,6 +91,20 @@ npm start       # build + run the production bundle
 - **Custom AudioWorklet deck processor** — sample-accurate playback with two paths: direct interpolation (vinyl mode) and [SoundTouchJS](https://github.com/cutterbl/SoundTouchJS) time-stretch (keylock mode); stems are mixed with click-free smoothed gains inside the worklet
 - **BPM analysis** — onset-energy autocorrelation with harmonic reinforcement + comb-filter beat phase estimation, in a Web Worker
 - **Stem separation** — spawned `audio-separator` CLI (Demucs / BS-Roformer models), cached per track+model in the app's data dir
+- **Drum sound switching & caching** — each pad either plays a decoded sample or a buffer synthesized by `renderDrum` from its model/tune/decay/tone/drive. `studio/drum-cache.ts` builds the cache key only from output-affecting parameters (each clamped exactly as the renderer clamps them) plus the sample rate, and keeps one buffer slot per pad (`VoiceBufferCache`): an unchanged key returns the same buffer object with no re-render (a **cache hit**), any audible change produces a new key and a fresh render (**invalidation / miss**). A sample whose file is missing, still loading, or failed to decode is simply not registered, so the pad falls back to its synthesized key; once the decoded sample arrives it atomically replaces the slot. Async loads are sequenced per pad in `studio/sample-loads.ts` with generation tokens, so a stale decode from a rapid drop/switch can never overwrite the last selection.
+
+## Tests
+
+The logic is covered by framework-free node tests (bundled with esbuild, plain assertions that throw on failure) — run them all with:
+
+```sh
+npm test
+```
+
+- `studio/drumsynth.test.ts` — the synthesizer itself: deterministic output, finite/normalized buffers, parameter ranges.
+- `studio/drum-cache.test.ts` — cache-key construction (only clamped, output-affecting params; sample-rate aware), hit vs. invalidation semantics of `VoiceBufferCache`, and the synth-fallback key for a not-ready sample.
+- `studio/sample-loads.test.ts` — per-pad generation tokens: the latest load wins under rapid switching, `cancel` invalidates in-flight loads, pads don't interfere.
+- `studio/engine-drums.test.ts` — full `StudioEngine` chain against a fake `AudioContext`: repeat triggers reuse one buffer, changing tune/decay/tone/drive/model re-renders, sample→synth round-trips leave no residue, failed/missing samples play synthesis, and rapid alternations always settle on the final choice.
 
 ## Roadmap
 

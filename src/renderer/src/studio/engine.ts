@@ -20,6 +20,7 @@ import {
 } from './types'
 import { DEFAULT_PATCH } from './patch'
 import { renderDrum } from './drumsynth'
+import { VoiceBufferCache, drumBufferKey, drumKeyString, type DrumBufferKey } from './drum-cache'
 import { SynthInstrument } from './synth'
 
 const EPSILON = 0.0001
@@ -180,9 +181,10 @@ export class StudioEngine implements StudioEngineApi {
 
   private readonly patches = new Map<string, SynthPatch>()
   private kit: DrumKit = structuredClone(DEFAULT_KIT)
-  private readonly drumBuffers = new Map<DrumVoiceId, AudioBuffer>()
-  private readonly drumBufferSignatures = new Map<DrumVoiceId, string>()
-  private readonly drumBufferSamples = new Map<DrumVoiceId, boolean>()
+  /** One single-entry cache per pad: holds the buffer matching its current key, or nothing before init. */
+  private readonly drumCaches = new Map<DrumVoiceId, VoiceBufferCache<AudioBuffer>>(
+    DRUM_VOICES.map((id) => [id, new VoiceBufferCache<AudioBuffer>()])
+  )
   private readonly drumSamples = new Map<string, RegisteredDrumSample>()
   private drumInput: GainNode | null = null
   private drumCompressor: DynamicsCompressorNode | null = null
@@ -393,38 +395,77 @@ export class StudioEngine implements StudioEngineApi {
     this.applyDrumBus()
   }
 
+  private drumCache(id: DrumVoiceId): VoiceBufferCache<AudioBuffer> {
+    let cache = this.drumCaches.get(id)
+    if (!cache) {
+      cache = new VoiceBufferCache<AudioBuffer>()
+      this.drumCaches.set(id, cache)
+    }
+    return cache
+  }
+
+  /**
+   * The cache key a pad would resolve to right now. A registered sample wins;
+   * everything else — no sample, a sample still loading, a failed decode, a
+   * missing file — falls back to the synthesized-drum key.
+   */
+  private keyForVoice(id: DrumVoiceId): DrumBufferKey {
+    const voice = this.kit.voices[id] ?? { ...DEFAULT_DRUM, model: DRUM_MODELS[id][0] }
+    const path = voice.sample?.path ?? null
+    const ready = path !== null && this.drumSamples.has(path)
+    const rate = this.ctx?.sampleRate ?? 0
+    return drumBufferKey(id, voice, rate, path, ready)
+  }
+
   private resolveDrumBuffers(ids: readonly DrumVoiceId[] = DRUM_VOICES): void {
     const ctx = this.ctx
     if (!ctx) return
     for (const id of ids) {
-      const voice = this.kit.voices[id] ?? { ...DEFAULT_DRUM, model: DRUM_MODELS[id][0] }
-      const path = voice.sample?.path
-      const registered = path ? this.drumSamples.get(path) : undefined
-      const sample = registered?.prepared
-      const signature = sample
-        ? `sample:${path}`
-        : `synth:${path ?? ''}:${voice.model}:${voice.tune}:${voice.decay}:${voice.tone}:${voice.drive}`
-      if (this.drumBufferSignatures.get(id) === signature) continue
-      if (sample) {
-        this.drumBuffers.set(id, sample)
-        this.drumBufferSamples.set(id, true)
-      } else {
+      const cache = this.drumCache(id)
+      const key = this.keyForVoice(id)
+      cache.resolve(key, (resolvedKey) => {
+        if (resolvedKey.kind === 'sample') {
+          const prepared = this.drumSamples.get(resolvedKey.path)?.prepared
+          if (prepared) return prepared
+        }
+        // Synth fallback (also reached if a promised sample vanished between
+        // key and resolve): render fresh from the clamped voice parameters.
+        const voice = this.kit.voices[id] ?? { ...DEFAULT_DRUM, model: DRUM_MODELS[id][0] }
         const rendered = renderDrum(id, voice, ctx.sampleRate)
         const buffer = ctx.createBuffer(1, rendered.length, ctx.sampleRate)
         buffer.getChannelData(0).set(rendered)
-        this.drumBuffers.set(id, buffer)
-        this.drumBufferSamples.set(id, false)
-      }
-      this.drumBufferSignatures.set(id, signature)
+        return buffer
+      })
     }
   }
 
   setDrumSample(path: string, buffer: AudioBuffer | null): void {
     if (buffer === null) this.drumSamples.delete(path)
     else this.drumSamples.set(path, { source: buffer, prepared: this.ctx ? this.prepareDrumSample(buffer) : null })
+    // The sample registry changed, so any pad pointing at this path must
+    // re-resolve: to the new sample when present, or back to synthesis.
     const affected = DRUM_VOICES.filter((id) => this.kit.voices[id]?.sample?.path === path)
-    for (const id of affected) this.drumBufferSignatures.delete(id)
+    for (const id of affected) this.drumCache(id).invalidate()
     this.resolveDrumBuffers(affected)
+  }
+
+  /**
+   * Introspection for tests and diagnostics: the resolved cache key (string
+   * form), whether the live buffer is a sample versus a synthesized render,
+   * and the cache hit/miss counters that prove reuse versus invalidation.
+   */
+  drumSoundKey(id: DrumVoiceId): string | null {
+    const key = this.drumCaches.get(id)?.currentKey
+    return key ? drumKeyString(key) : null
+  }
+
+  drumIsSample(id: DrumVoiceId): boolean {
+    return this.drumCaches.get(id)?.currentKey?.kind === 'sample' ? true : false
+  }
+
+  drumCacheStats(id: DrumVoiceId): { hits: number; misses: number } {
+    const cache = this.drumCaches.get(id)
+    return { hits: cache?.hitCount ?? 0, misses: cache?.missCount ?? 0 }
   }
 
   private prepareDrumSample(source: AudioBuffer): AudioBuffer {
@@ -465,7 +506,7 @@ export class StudioEngine implements StudioEngineApi {
   triggerDrum(id: DrumVoiceId, velocity = 1, when?: number): void {
     const ctx = this.ctx
     const bus = this.drumBus
-    const buffer = this.drumBuffers.get(id)
+    const buffer = this.drumCaches.get(id)?.currentBuffer
     if (!ctx || !bus || !buffer || !this.drumInput || !this.drumRoomInput) return
     const voice = this.kit.voices[id] ?? { ...DEFAULT_DRUM, model: DRUM_MODELS[id][0] }
     const time = Math.max(when ?? ctx.currentTime, ctx.currentTime)
@@ -480,7 +521,7 @@ export class StudioEngine implements StudioEngineApi {
     panner.pan.value = clamp(voice.pan, -1, 1)
     const nodes: AudioNode[] = [source, output, panner]
     let tail: AudioNode = source
-    const isSample = this.drumBufferSamples.get(id) === true
+    const isSample = this.drumCaches.get(id)?.currentKey?.kind === 'sample'
     let playbackRate = 1
     if (isSample) {
       playbackRate = 2 ** (clamp(voice.tune, -24, 24) / 12)
