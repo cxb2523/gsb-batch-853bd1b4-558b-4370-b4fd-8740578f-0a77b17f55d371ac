@@ -46,7 +46,7 @@ test('local walking yields immediately to the defuse objective',()=>{
   s.bomb={...s.bomb,status:'planted',x:0,z:2,y:0};s.phase='planted';
   (sim as any).brains[a.id].walkTurn={point:{x:4,z:12,y:0},center:{x:3,z:10,y:0},until:20,guard:true};
   (sim as any).bot(a,1/60);
-  assert.equal((sim as any).interactionActors.has(a.id),true);assert.equal(a.moving,false);assert.equal(a.crouched,true);
+  assert.equal((sim as any).interactHeld.has(a.id),true);assert.equal(a.moving,false);assert.equal(a.crouched,true);
  }finally{setActiveMap('desert');}
 });
 test('seeing an enemy interrupts a local walking turn immediately',()=>{

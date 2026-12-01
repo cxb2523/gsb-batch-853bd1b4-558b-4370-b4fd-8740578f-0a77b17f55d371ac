@@ -219,8 +219,16 @@ export function botObjective(actor:Actor,state:GameSnapshot,includePlayer=false,
  const bomb=state.bomb,allies=state.actors.filter(a=>a.team===actor.team&&a.health>0);
  if(bomb.status==='planted'){
   if(actor.faction==='ct'){
+   // A defuser already holding the bomb owns the slot until the hold breaks;
+   // the simulation clears defuserId (and progress) at that moment, after which
+   // a fresh defuser is elected. Everyone else guards instead of crowding in.
+   if(bomb.defuserId!==null&&bomb.defuserId!==actor.id){
+    const slot=allies.findIndex(a=>a.id===actor.id),angle=(slot/Math.max(3,allies.length))*Math.PI*2,radius=3+slot%2;
+    return {point:objectiveFloor({x:bomb.x+Math.cos(angle)*radius,y:bomb.y,z:bomb.z+Math.sin(angle)*radius}),role:'guard'};
+   }
+   if(bomb.defuserId===actor.id)return {point:bomb,role:'defuse'};
    const candidates=allies.filter(a=>includePlayer||!a.player||a.id===bomb.defuserId);
-   const defuser=candidates.find(a=>a.id===bomb.defuserId)??candidates.sort((a,b)=>
+   const defuser=candidates.sort((a,b)=>
     (Math.hypot(a.x-bomb.x,a.z-bomb.z)-(a.defuseKit?3:0))-(Math.hypot(b.x-bomb.x,b.z-bomb.z)-(b.defuseKit?3:0))||a.id-b.id)[0];
    if(defuser?.id===actor.id)return {point:bomb,role:'defuse'};
   }
