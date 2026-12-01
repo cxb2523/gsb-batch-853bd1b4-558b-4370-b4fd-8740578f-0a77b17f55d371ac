@@ -438,4 +438,167 @@ const SLACK_PX = 8
   equal(overlay.dynamicCap, 30, "compositor: and a low setting is kept")
 }
 
+// --- renderer switch: the live scene is handed to the new renderer -----------
+// Mirrors stage.js apply(): snapshot the old renderer, detach it, attach the
+// new one and rebuild the scene on it — all synchronously, so no time passes.
+
+const switchTo = (env, old, name, player, cfg = { dpr: 1, dedup: false }) => {
+  const handoff = old.handoff()
+  old.detach()
+  const next = new env.SYCDanmaku[name](cfg)
+  next.attach(player)
+  next.receive(handoff)
+  return next
+}
+
+{
+  // Canvas -> compositor: visible comments keep text, author, role, Super Chat
+  // amount and color, and continue moving from exactly where they were.
+  const env = makeEnv()
+  const player = env.makeElement("div")
+  const canvas = new env.SYCDanmaku.DanmakuOverlay({ dpr: 1, dedup: false })
+  canvas.attach(player)
+  env.frame()
+  canvas.push(payload("first", { author: "Alice" }))
+  canvas.push(payload("thanks", { kind: "paid", amount: "¥500", paidColor: "#e62117", author: "Bob" }))
+  canvas.push(payload("mod here", { authorType: "moderator" }))
+  env.frame(16) // admitted
+  env.frame(16) // moving
+  env.frame(16)
+  equal(canvas.active.length, 3, "switch: three comments on the canvas")
+  const before = new Map(canvas.active.map(a => [a.payload.text, { x: a.x, y: a.y, vx: a.vx }]))
+  const surface = canvas.canvas
+
+  const next = switchTo(env, canvas, "CompositorOverlay", player)
+  equal(surface.isConnected, false, "switch: the old canvas is removed")
+  equal(canvas.running, false, "switch: the old renderer is stopped")
+  equal(next.layer.isConnected, true, "switch: the new layer is attached")
+  equal(player.children.filter(c => c === next.layer).length, 1, "switch: exactly one surface on the stage")
+  equal(next.active.length, 3, "switch: every visible comment is rebuilt")
+  equal(next.layer.children.length, 3, "switch: one element per visible comment")
+
+  const byText = new Map(next.active.map(a => [a.payload.text, a]))
+  const paid = byText.get("thanks")
+  equal(paid.el.style.background, "rgba(230,33,23,0.92)", "switch: a Super Chat keeps its tier band")
+  equal(paid.el.textContent, "Bob: ¥500 thanks", "switch: author and amount survive the switch")
+  equal(byText.get("mod here").el.style.color, "#5e9bff", "switch: role colors survive the switch")
+
+  for (const [text, prev] of before) {
+    const sprite = byText.get(text)
+    ok(near(sprite.x0, prev.x), `switch: "${text}" continues from where it was`)
+    ok(near(sprite.y, prev.y), `switch: "${text}" keeps its lane`)
+    ok(near(Math.abs((sprite.x1 - sprite.x0) / sprite.durMs), prev.vx), `switch: "${text}" keeps its speed`)
+  }
+  const moving = byText.get("first")
+  moving.anim.currentTime = 100
+  ok(near(next._spriteX(moving), moving.x0 - moving.vx * 100), "switch: and keeps moving at that speed")
+  equal(next.push(payload("right after switch")), true, "switch: the new renderer is live, not mistaken for paused")
+}
+
+{
+  // Compositor -> canvas: positions read from the animation clock carry over.
+  const env = makeEnv()
+  const player = env.makeElement("div")
+  const dom = new env.SYCDanmaku.CompositorOverlay({ dpr: 1, dedup: false })
+  dom.attach(player)
+  env.frame()
+  dom.push(payload("moving one"))
+  dom.push(payload("moving two"))
+  env.frame(250) // the batch admits both
+  equal(dom.active.length, 2, "switch: two comments on the layer")
+  const layer = dom.layer
+  // Mid-flight: both animations are partway across the stage.
+  for (const sprite of dom.active) sprite.anim.currentTime = 1200
+  const expected = new Map(dom.active.map(a => [a.payload.text, dom._spriteX(a)]))
+  for (const x of expected.values()) ok(x > 0 && x < dom.w, "switch: comments are mid-stage")
+
+  const next = switchTo(env, dom, "DanmakuOverlay", player)
+  equal(layer.isConnected, false, "switch: the old layer is removed")
+  equal(next.canvas.isConnected, true, "switch: the canvas is attached")
+  equal(next.active.length, 2, "switch: both comments are rebuilt on the canvas")
+  for (const a of next.active) {
+    ok(near(a.x, expected.get(a.payload.text)), "switch: the canvas continues from the same position")
+  }
+  const xs = new Map(next.active.map(a => [a.payload.text, a.x]))
+  env.frame(16)
+  equal(next._drawn, 2, "switch: the canvas draws both comments")
+  for (const a of next.active) {
+    const dx = xs.get(a.payload.text) - a.x
+    ok(dx > 0 && dx <= a.vx * 50, "switch: motion continues in the same direction, no jump")
+  }
+}
+
+{
+  // Queued-but-not-shown comments move to the new renderer's queue and are
+  // admitted by its own policy — shown once, nowhere twice.
+  const env = makeEnv()
+  const player = env.makeElement("div")
+  const dom = new env.SYCDanmaku.CompositorOverlay({ dpr: 1, dedup: false })
+  dom.attach(player)
+  env.frame()
+  dom.push(payload("on screen"))
+  env.frame(250) // admitted
+  dom.push(payload("queued one"))
+  dom.push(payload("queued two"))
+  equal(queued(dom), 2, "switch: two comments wait in the old queue")
+
+  const next = switchTo(env, dom, "DanmakuOverlay", player)
+  equal(queued(dom), 0, "switch: the old queue goes away with the old renderer")
+  env.frame(16)
+  equal(next.active.length, 3, "switch: queued comments are admitted by the new renderer")
+  const texts = next.active.map(a => a.payload.text).sort()
+  equal(texts.join(), "on screen,queued one,queued two", "switch: nothing lost, nothing shown twice")
+  equal(next.layer ?? null, null, "switch: no compositor layer on the canvas renderer")
+  equal(player.children.length, 1, "switch: a single surface remains on the stage")
+}
+
+{
+  // Switching while paused with the video: the visible scene is kept (paused),
+  // the backlog is dropped as a pause drops it, and resume shows only new ones.
+  const env = makeEnv()
+  const player = env.makeElement("div")
+  const dom = new env.SYCDanmaku.CompositorOverlay({ dpr: 1, dedup: false })
+  dom.attach(player)
+  env.frame()
+  dom.push(payload("visible"))
+  env.frame(250)
+  dom.push(payload("still queued"))
+  dom.stop() // video paused
+
+  // stage.js: hand over the scene, keep only what was visible, stay paused.
+  const handoff = dom.handoff()
+  dom.detach()
+  const next = new env.SYCDanmaku.DanmakuOverlay({ dpr: 1, dedup: false })
+  next.attach(player)
+  next.receive({ sprites: handoff.sprites, pending: [] })
+  next.stop()
+
+  equal(next.active.length, 1, "switch while paused: the visible comment is kept")
+  equal(queued(next), 0, "switch while paused: the backlog is dropped")
+  equal(next.push(payload("during pause")), false, "switch while paused: new comments are refused")
+  next.start()
+  env.frame(16)
+  equal(next.active.length, 1, "switch while paused: resume releases no backlog")
+  equal(next.push(payload("after resume")), true, "switch while paused: live comments flow again")
+  env.frame(16)
+  equal(next.active.length, 2, "switch while paused: and new ones are shown")
+}
+
+{
+  // Switching back and forth loses nothing: compositor -> canvas -> compositor.
+  const env = makeEnv()
+  const player = env.makeElement("div")
+  let overlay = new env.SYCDanmaku.CompositorOverlay({ dpr: 1, dedup: false })
+  overlay.attach(player)
+  env.frame()
+  overlay.push(payload("round trip"))
+  env.frame(250)
+  overlay = switchTo(env, overlay, "DanmakuOverlay", player)
+  env.frame(16)
+  overlay = switchTo(env, overlay, "CompositorOverlay", player)
+  equal(overlay.active.length, 1, "switch: a comment survives two switches")
+  equal(overlay.layer.children.length, 1, "switch: and is on the layer once")
+  equal(overlay.active[0].payload.text, "round trip", "switch: with its payload intact")
+}
+
 console.log(`extension danmaku ok (${checks} assertions)`)

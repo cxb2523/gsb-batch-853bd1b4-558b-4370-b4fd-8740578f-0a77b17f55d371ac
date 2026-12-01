@@ -354,6 +354,16 @@
       sprite.el = el;
       sprite.anim = null;
       this.layer.appendChild(el);
+      const motion = prep.motion;
+      if (motion) {
+        // Restored from the other renderer: keep going from where it was.
+        if (motion.pinned) {
+          this._place(sprite);
+          return;
+        }
+        this._run(sprite, motion.x, dir < 0 ? -sprite.w - EXIT_SLACK_PX : this.w);
+        return;
+      }
       this._run(sprite, dir < 0 ? this.w : -sprite.w - EXIT_SLACK_PX, dir < 0 ? -sprite.w - EXIT_SLACK_PX : this.w, prep.delay);
     }
 

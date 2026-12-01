@@ -339,6 +339,58 @@
       this.recentBucketMap.clear();
     }
 
+    // --- renderer switch ------------------------------------------------------
+    // Snapshot the live scene so the other renderer can take over without a
+    // visible cut: every on-screen comment with its display payload (text,
+    // author, role, Super Chat amount/color) and its motion, plus the payloads
+    // still queued. receive() is the other half. The switch itself is not a
+    // pause: the scene is handed over, not dropped.
+    handoff() {
+      const dir = this.cfg.flowDirection === "ltr" ? 1 : -1;
+      const sprites = [];
+      for (const a of this.active) {
+        if (!a.active || !a.payload) continue;
+        const x = this._spriteX(a);
+        // Remaining lifetime: when the tail will have left the far edge, plus
+        // the same slack a fresh admission gets.
+        const exitMs = a.vx > 0
+          ? (dir < 0 ? (x + a.w) / a.vx : (this.w - x) / a.vx)
+          : 0;
+        sprites.push({
+          payload: a.payload,
+          priority: a.priority,
+          x, y: a.y, vx: a.vx,
+          ttlMs: Math.max(0, exitMs) + 600,
+          pinned: Boolean(a.pinned)
+        });
+      }
+      const pending = [];
+      for (let i = this.readyHead; i < this.ready.length; i++) pending.push(this.ready[i].payload);
+      for (let i = this.pendingHead; i < this.pending.length; i++) pending.push(this.pending[i].payload);
+      return { sprites, pending };
+    }
+
+    // Rebuild a scene captured by handoff(). Visible comments keep their place
+    // and speed; queued ones go through this renderer's own admission (push),
+    // so the switch neither loses the scene nor shows a comment twice.
+    receive(handoff) {
+      if (!handoff || !this.attached) return;
+      for (const sprite of handoff.sprites || []) this._restoreSprite(sprite);
+      for (const payload of handoff.pending || []) this.push(payload);
+    }
+
+    _restoreSprite(snapshot) {
+      const payload = snapshot?.payload;
+      if (!payload || !payload.text || !this._typeVisible(payload)) return false;
+      const prep = this._prepare(payload, snapshot.priority ?? this._priority(payload));
+      if (!prep) return false;
+      prep.motion = {
+        x: snapshot.x, y: snapshot.y, vx: snapshot.vx,
+        ttlMs: snapshot.ttlMs, pinned: Boolean(snapshot.pinned)
+      };
+      return this._admit(prep);
+    }
+
     setConfig(partial) {
       const next = normalizeScaleConfig(partial) || {};
       const shouldClearRasterCache = RASTER_CONFIG_KEYS.some((key) =>
@@ -648,27 +700,35 @@
       // A renderer may start a comment a little after admitting it (prep.delay,
       // see the compositor renderer): its lane is booked from when it enters.
       const now = this._now() + (prep.delay || 0);
+      const dir = this.cfg.flowDirection === "ltr" ? 1 : -1;
+      // A comment restored from a renderer switch keeps the path it was on:
+      // same place, same speed, same lane — the switch itself is invisible.
+      const motion = prep.motion || null;
       // A tier's time is how long a comment's head takes to cross the stage,
       // so the tiers differ in speed whatever the comment's width: a wide
       // comment stays on screen longer instead of moving faster.
-      const vx = (this.w + this.gap) / prep.dur; // px per ms
-      const lane = this._pickLane(now, vx);
-      const dir = this.cfg.flowDirection === "ltr" ? 1 : -1;
-      const startX = dir < 0 ? this.w : -prep.w;
+      const vx = motion && motion.vx > 0 ? motion.vx : (this.w + this.gap) / prep.dur; // px per ms
+      const lane = motion ? this._laneForY(motion.y) : this._pickLane(now, vx);
+      const startX = motion ? motion.x : dir < 0 ? this.w : -prep.w;
       const dist = this.w + prep.w + this.gap;
-      this.lanes[lane] = now + (prep.w + this.gap) / vx;
-      this.laneExit[lane] = now + (this.w + prep.w) / vx;
+      if (motion) this._bookRestoredLane(lane, startX, prep.w, vx, dir, now);
+      else {
+        this.lanes[lane] = now + (prep.w + this.gap) / vx;
+        this.laneExit[lane] = now + (this.w + prep.w) / vx;
+      }
 
       const slot = prep.slot;
       const entry = {
         img: slot?.img, sx: slot?.sx, sy: slot?.sy, sw: slot?.sw, sh: slot?.sh, page: slot?.page,
         w: prep.w, h: prep.h,
-        x: startX, y: this.laneTop + lane * this.laneH + this.laneH / 2,
+        x: startX, y: motion ? motion.y : this.laneTop + lane * this.laneH + this.laneH / 2,
         author: prep.payload.author || "", channel: prep.payload.authorChannelId || "",
-        vx, ttlMs: dist / vx + 600, priority: prep.priority,
+        vx, ttlMs: motion ? motion.ttlMs : dist / vx + 600, priority: prep.priority,
         id: this.nextSpriteId++,
         index: this.active.length,
-        active: true
+        active: true,
+        pinned: Boolean(motion && motion.pinned),
+        payload: prep.payload // kept so a renderer switch can rebuild the scene
       };
       this._mount(entry, prep, dir);
       this.active.push(entry);
@@ -795,6 +855,12 @@
     // the player stays clickable; content.js forwards the player's right-clicks
     // and drags here, and asks hitState() whether a comment is under the cursor.
 
+    // Where a sprite is right now. The canvas renderer tracks x itself; the
+    // compositor renderer reads its animation clock (danmaku-dom.js).
+    _spriteX(sprite) {
+      return sprite.x;
+    }
+
     // Topmost comment under a stage-local point, or null.
     _hitTest(x, y) {
       const arr = this.active;
@@ -902,6 +968,22 @@
         if (f < bestFree) { bestFree = f; best = i; }
       }
       return best;
+    }
+
+    // The lane a restored comment's y belongs to (same stage, same geometry).
+    _laneForY(y) {
+      return clamp(0, this.laneCount - 1, Math.round((y - this.laneTop - this.laneH / 2) / this.laneH));
+    }
+
+    // Book a restored comment's lane from where it is now, so a new comment is
+    // not sent into it. Same semantics as a fresh admission, measured from the
+    // restored position instead of the entry edge.
+    _bookRestoredLane(lane, x, w, vx, dir, now) {
+      if (!(vx > 0)) return;
+      const clearsEntry = dir < 0 ? (x + w - this.w) / vx : -x / vx;
+      const clearsExit = dir < 0 ? (x + w) / vx : (this.w - x) / vx;
+      this.lanes[lane] = Math.max(this.lanes[lane], now + Math.max(0, clearsEntry));
+      this.laneExit[lane] = Math.max(this.laneExit[lane], now + Math.max(0, clearsExit));
     }
 
     // Break plain text into rendered lines. With wrapText off the text is

@@ -193,7 +193,12 @@ routine 0.5 s tasks; in the stage it has its own process and frame clock (see
   that frame also removes the comments that have left. `DanmakuOverlay`
   (`danmaku.js`) redraws every comment on a canvas each frame from shared
   sprite-atlas pages; it handles far more comments at once and is selected
-  with the "Renderer" setting. Why the default changed, with measurements, is
+  with the "Renderer" setting. Switching the setting hands the live scene to
+  the new renderer (`handoff()`/`receive()` in `danmaku.js`): visible comments
+  keep their payload, place and speed, and comments still queued are
+  re-admitted by the new renderer's own policy — the switch is not a pause,
+  so nothing on screen is dropped or shown twice. Why the default changed,
+  with measurements, is
   in "Compositor Renderer" in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 - Comments are live. `push()` refuses a comment while no frames are being
   produced (hidden tab, player scrolled out of view, video paused with "Pause

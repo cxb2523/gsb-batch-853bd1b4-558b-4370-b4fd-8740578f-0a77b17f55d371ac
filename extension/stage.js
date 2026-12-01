@@ -14,7 +14,8 @@
 
   // Two renderers share one engine (see danmaku-dom.js): the compositor-driven
   // one is the default, the canvas one is kept for extremely dense chats. The
-  // "renderer" setting picks; switching rebuilds the stage in place.
+  // "renderer" setting picks; switching hands the live scene to the new
+  // renderer (handoff/receive in danmaku.js) instead of clearing it.
   const { DanmakuOverlay, CompositorOverlay } = globalThis.SYCDanmaku;
   const stageEl = document.getElementById("stage");
   let overlay = null;
@@ -145,6 +146,12 @@
       overlay.setConfig(config);
       return;
     }
+    // Renderer switch: hand the live scene to the new renderer. Visible
+    // comments keep their place and motion; comments still queued go through
+    // the new renderer's own admission. The switch is not a pause, so nothing
+    // on screen is dropped — but a paused stage stays paused, and keeps only
+    // what was visible (a pause drops the backlog anyway).
+    const handoff = overlay?.handoff() ?? null;
     overlay?.detach();
     selected = null;
     hoverState = 0;
@@ -152,6 +159,7 @@
     overlay = wanted === "canvas" ? new DanmakuOverlay(config) : new CompositorOverlay(config);
     globalThis.__sycOverlay = overlay; // exposed for debugging / e2e perf checks
     overlay.attach(stageEl);
+    if (handoff) overlay.receive(stopped ? { sprites: handoff.sprites, pending: [] } : handoff);
     if (stopped) overlay.stop();
   };
   Settings.onChange(apply);
