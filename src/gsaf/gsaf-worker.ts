@@ -1,32 +1,7 @@
 import decoderSource from '../../lib/gsaf/gsaf-decoder.js';
 
-/** The header facts the player needs, read once when the file opens. */
-type GsafHeader = {
-    frameCount: number;
-    maxSplats: number;
-    fps?: number;
-    boundsMin: [number, number, number];
-    boundsMax: [number, number, number];
-    /** Asset to canonical (y up, -z forward) rotation, `[w, x, y, z]`. */
-    canonicalRotation?: [number, number, number, number];
-    canonicalTranslation?: [number, number, number];
-};
-
-/**
- * One decoded frame in the layout of the engine's default container format, padded to the
- * texture size: centers as RGBA32F, colors, scales and rotations as RGBA16F (half floats), plus
- * the xyz centers the sorter reads. The same buffers travel to the worker and back for every
- * frame, so playback allocates nothing.
- */
-type GsafFrameBuffers = {
-    center: Float32Array;
-    color: Uint16Array;
-    scale: Uint16Array;
-    rotation: Uint16Array;
-    centers: Float32Array;
-};
-
-type GsafFrame = GsafFrameBuffers & { index: number; count: number };
+export type { GsafFrame, GsafFrameBuffers, GsafHeader } from './gsaf-types';
+import type { GsafFrame, GsafFrameBuffers, GsafHeader } from './gsaf-types';
 
 // The worker's code. It runs in the worker after the decoder glue, which defines
 // `createGsafModule`, so it is stringified and must not reference anything outside itself.
@@ -272,4 +247,3 @@ class GsafDecoder {
 }
 
 export { compileGsafDecoder, GsafDecoder };
-export type { GsafFrame, GsafFrameBuffers, GsafHeader };

@@ -273,6 +273,21 @@ const buildSettings = {
     plugins: [typescriptPlugin({ noEmit: true })]
 };
 
+// Test-only bundle of the engine-free gsaf playback state machine and loader (src/gsaf). It has
+// no playcanvas, worker or wasm in its graph, so node's test runner drives it with fakes. It
+// lands in test-build (git-ignored, not in package.json `files`) rather than dist, so it is never
+// published. The source is named gsaf-internals (not *-test) so node's test runner does not glob
+// it.
+const buildGsafTest = {
+    input: 'src/module/gsaf-internals.ts',
+    output: {
+        file: 'test-build/gsaf.js',
+        format: 'esm',
+        sourcemap: true
+    },
+    plugins: [typescriptPlugin({ noEmit: true })]
+};
+
 // Declarations are bundled from the source, so the published types cannot drift from the
 // implementation. Each entry produces one flat .d.ts with no internal modules exposed.
 const buildDistTypes = {
@@ -316,6 +331,7 @@ export default [
     buildViewer,
     buildGsafDecoder,
     buildSettings,
+    buildGsafTest,
     buildDistTypes,
     buildViewerTypes,
     buildGsafDecoderTypes,
