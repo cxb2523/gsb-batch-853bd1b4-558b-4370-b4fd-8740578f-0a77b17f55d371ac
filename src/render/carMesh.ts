@@ -320,6 +320,36 @@ export function makeCarMesh(livery: Livery, isPlayer = false): THREE.Group {
 }
 
 /**
+ * Release every GPU resource owned by a car visual (root mesh, shield bubble,
+ * name tag). Removing an object from the scene only detaches it; without
+ * disposal its geometries, materials and canvas textures stay allocated, so
+ * repeated restart / quit cycles would leak a full car's worth of GPU memory
+ * each time. Shared track/world resources are never touched here.
+ */
+export function disposeCarVisuals(root: THREE.Object3D): void {
+  root.traverse((node) => {
+    const mesh = node as THREE.Mesh;
+    if (mesh.geometry) mesh.geometry.dispose();
+    const material = (mesh as THREE.Mesh).material as
+      | THREE.Material
+      | THREE.Material[]
+      | undefined;
+    if (Array.isArray(material)) {
+      for (const m of material) disposeMaterial(m);
+    } else if (material) {
+      disposeMaterial(material);
+    }
+  });
+}
+
+function disposeMaterial(material: THREE.Material): void {
+  // Name tags and any other textured parts own a canvas texture.
+  const withMap = material as THREE.Material & { map?: THREE.Texture | null };
+  if (withMap.map) withMap.map.dispose();
+  material.dispose();
+}
+
+/**
  * Floating driver name. Redrawn once the webfont has actually loaded, because
  * drawing at boot races the font fetch and bakes the fallback in forever.
  */

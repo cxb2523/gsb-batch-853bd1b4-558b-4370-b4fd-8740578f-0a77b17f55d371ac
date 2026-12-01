@@ -51,6 +51,13 @@ const CATCHUP_PUSH = 0.05;
  */
 export type CarFactory = (livery: Livery, isPlayer: boolean, name: string) => CarSim;
 
+/**
+ * Optional teardown counterpart to the factory. The browser uses it to release
+ * the GPU resources of a car visual when its session ends; the headless
+ * verifier has nothing to dispose and leaves it unset.
+ */
+export type CarDisposer = (car: CarSim) => void;
+
 export type RaceState = 'attract' | 'countdown' | 'race' | 'paused' | 'results';
 
 export interface GridRow {
@@ -113,11 +120,13 @@ export class RaceDirector {
   catchUp = true;
 
   private readonly carFactory: CarFactory;
+  private readonly carDisposer?: CarDisposer;
 
-  constructor(env: SimEnv, events: RaceEvents = {}, carFactory?: CarFactory) {
+  constructor(env: SimEnv, events: RaceEvents = {}, carFactory?: CarFactory, carDisposer?: CarDisposer) {
     this.env = env;
     this.events = events;
     this.carFactory = carFactory ?? ((livery, isPlayer, name) => new CarSim(null, { name, color: livery.color, isPlayer }));
+    this.carDisposer = carDisposer;
     this.items = new ItemField(env);
     env.track.makeCheckpoints(CHECKPOINTS);
     this.spawnAttractPack();
@@ -131,8 +140,11 @@ export class RaceDirector {
 
   private clearCars(): void {
     for (const c of this.cars) {
+      // The disposer owns the whole visual subtree (mesh plus its shield and
+      // name-tag children), so it runs first and releases GPU resources the
+      // sim cannot see; detaching the root then removes every part at once.
+      if (this.carDisposer) this.carDisposer(c);
       if (c.mesh) this.env.scene.remove(c.mesh);
-      if (c.shieldMesh) this.env.scene.remove(c.shieldMesh);
     }
     this.cars.length = 0;
   }
@@ -163,6 +175,10 @@ export class RaceDirector {
       this.cars.push(sim);
     }
     this.player = this.cars[0];
+    // The standings must describe the cars that actually exist. Without this
+    // the order array kept referencing the previous (now detached) field after
+    // a quit-to-menu, so playerPosition read P0 and the HUD listed ghost cars.
+    this.recomputeOrder();
   }
 
   private spawnRaceGrid(): void {
@@ -210,15 +226,22 @@ export class RaceDirector {
       c.lapTimes = [];
       c.cpIndex = 0;
       c.finished = false;
+      c.finishTime = 0;
       c.boost = 0.62;
       c.lapStart = 0;
       c.item = null;
       c.shieldT = 0;
       c.turboT = 0;
       c.stunT = 0;
+      c.stunSpin = 0;
       c.wrongWayT = 0;
       c.offRoadT = 0;
       c.stuckTimer = 0;
+      c.aiUseCd = 0;
+      c.padCooldown = -1;
+      c.boosting = false;
+      c.turboing = false;
+      c.braking = false;
     }
     this.recomputeOrder();
     this.events.onStateChange?.(this.state);
@@ -244,6 +267,21 @@ export class RaceDirector {
   quitToMenu(): void {
     this.state = 'attract';
     this.env.audio.duck(true);
+    // Return every transient race system to its pre-race state: power-up
+    // boxes re-arm and any rockets, peels and explosion rings still in the
+    // world are removed, otherwise the previous session's hazards hang around
+    // behind the menu and would still be there when the next race starts.
+    this.items.reset();
+    this.clock = 0;
+    this.acc = 0;
+    this.bestLap = null;
+    this.countdownT = 0;
+    this.standingsT = 0;
+    this.wrongWayT = 0;
+    this.noticeT = 0;
+    this.finishDelay = 0;
+    this.usedItemPrev = false;
+    this.wasBoosting = false;
     this.spawnAttractPack();
     this.events.onCountdown?.(null);
     this.events.onStateChange?.(this.state);

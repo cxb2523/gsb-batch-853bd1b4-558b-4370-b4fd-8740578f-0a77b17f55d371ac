@@ -74,6 +74,27 @@ export class Dust {
     (this.points.material as THREE.ShaderMaterial).uniforms.uPix.value = pr;
   }
 
+  /**
+   * Empty the buffer and drop per-car emission state. Called whenever a race
+   * session is torn down so grains thrown by the previous field cannot linger
+   * into the attract loop or the next grid, and so dead CarSim keys do not
+   * accumulate in the emission map across restarts.
+   */
+  clear(): void {
+    this.life.fill(0);
+    this.maxLife.fill(0);
+    this.size.fill(0);
+    this.pos.fill(0);
+    this.vel.fill(0);
+    this.head = 0;
+    this.emitAcc.clear();
+    const g = this.points.geometry;
+    g.attributes.position.needsUpdate = true;
+    g.attributes.aLife.needsUpdate = true;
+    g.attributes.aMaxLife.needsUpdate = true;
+    g.attributes.aSize.needsUpdate = true;
+  }
+
   emit(x: number, y: number, z: number, vx: number, vy: number, vz: number, size: number, life: number): void {
     const i = this.head;
     this.head = (this.head + 1) % MAX;

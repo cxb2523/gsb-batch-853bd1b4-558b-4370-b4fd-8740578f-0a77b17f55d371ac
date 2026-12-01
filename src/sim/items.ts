@@ -174,6 +174,13 @@ export class ItemField {
     this.peels.length = 0;
     for (const r of this.rockets) this.env.scene.remove(r.mesh);
     this.rockets.length = 0;
+    // Retire pooled explosion rings too: they live directly on the scene, not
+    // under a car, so tearing the field down would otherwise leave them lit.
+    for (const fx of this.fx) {
+      fx.life = 0;
+      fx.t = 0;
+      fx.mesh.visible = false;
+    }
   }
 
   /** Trailing cars get better rolls, which keeps the field bunched up. */

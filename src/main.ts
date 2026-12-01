@@ -27,7 +27,7 @@ import { World, QUALITY } from './render/world';
 import { createSky } from './render/sky';
 import { ChaseCam, CinematicCam } from './render/cameras';
 import { Dust } from './render/dust';
-import { makeCarMesh, makeNameTag } from './render/carMesh';
+import { makeCarMesh, makeNameTag, disposeCarVisuals } from './render/carMesh';
 import { createMenu } from './ui/menu';
 import { createTouchControls } from './ui/touch';
 import type { Livery } from './core/liveries';
@@ -154,6 +154,12 @@ async function boot(): Promise<void> {
       },
     },
     carFactory,
+    (car) => {
+      // Release the mesh, shield bubble and name tag of a car from a session
+      // that is being torn down, so restart / quit cycles do not leak GPU
+      // memory or leave invisible objects attached to the scene.
+      if (car.mesh) disposeCarVisuals(car.mesh);
+    },
   );
   chase.snap(director.player, terrain);
 
@@ -167,17 +173,20 @@ async function boot(): Promise<void> {
   // ---- menu ---------------------------------------------------------------
   const menu = createMenu({
     onStartRace: () => {
+      dust.clear();
       director.startRace();
       chase.snap(director.player, terrain);
       menu.showScreen('none');
     },
     onResume: () => director.resume(),
     onRestart: () => {
+      dust.clear();
       director.startRace();
       chase.snap(director.player, terrain);
       menu.showScreen('none');
     },
     onQuitToMenu: () => {
+      dust.clear();
       director.quitToMenu();
       menu.updateHud({ visible: false });
       menu.showScreen('main');
@@ -356,11 +365,15 @@ async function boot(): Promise<void> {
     director.update(dt);
     sky.update(dt, elapsed);
 
-    // Meshes, dust and name tags follow the simulation every frame.
+    // Meshes, dust and name tags follow the simulation every frame. While the
+    // race is paused nothing race-driven may advance: the director already
+    // freezes the clock and physics, so dust and boost-pad decay are gated on
+    // the same active states to keep the whole frame consistent with the
+    // freeze rather than letting particles keep flying behind the overlay.
     const now = performance.now() / 1000;
     for (const c of director.cars) {
       c.syncMesh(dt, now);
-      dust.emitFromCar(c, dt, terrain);
+      if (racing) dust.emitFromCar(c, dt, terrain);
       if (c.tag) {
         if (director.state === 'attract') {
           c.tag.material.opacity = 0;
@@ -374,12 +387,14 @@ async function boot(): Promise<void> {
         }
       }
     }
-    dust.update(dt, terrain);
+    if (racing) {
+      dust.update(dt, terrain);
 
-    for (const pad of track.chevrons) {
-      if (!pad.mesh) continue;
-      const mat = pad.mesh.material as THREE.Material & { opacity: number };
-      if (mat.opacity > 0.95) mat.opacity = Math.max(0.95, mat.opacity - dt * 1.2);
+      for (const pad of track.chevrons) {
+        if (!pad.mesh) continue;
+        const mat = pad.mesh.material as THREE.Material & { opacity: number };
+        if (mat.opacity > 0.95) mat.opacity = Math.max(0.95, mat.opacity - dt * 1.2);
+      }
     }
 
     // ---- camera + HUD ----------------------------------------------------
@@ -460,6 +475,7 @@ async function boot(): Promise<void> {
   if (params.get('race') === '1') {
     // Auto-start, for soak testing and automated playtests.
     setTimeout(() => {
+      dust.clear();
       director.startRace();
       chase.snap(director.player, terrain);
       menu.showScreen('none');
