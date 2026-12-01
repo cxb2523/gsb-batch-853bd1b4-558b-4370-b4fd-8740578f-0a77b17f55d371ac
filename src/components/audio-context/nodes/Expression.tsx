@@ -5,6 +5,8 @@ import { prop, reactive } from "@vicimpa/decorators";
 
 import { AudioPort } from "../ports/AudioPort";
 import { BaseNode } from "../lib/BaseNode";
+import { KernelController } from "../lib/kernelController";
+import type { WorkletPort } from "../lib/kernelController";
 import { Number } from "../lib/Number";
 import { SignalNode } from "../lib/signalNode";
 import { SquareFunction } from "lucide-react";
@@ -77,7 +79,6 @@ const ExpressionField = ({ text, draft, invalid, onCommit }: TExpressionFieldPro
 @reactive()
 export default class extends BaseNode {
   #out = new GainNode(ctx);
-  #version = 0;
 
   @store _a = new SignalNode(220, { default: 220 });
   @store _b = new SignalNode(0.5, { default: 0.5 });
@@ -93,7 +94,9 @@ export default class extends BaseNode {
 
   _compiled = computed(() => compile(this.expression));
 
-  // Пока поле редактируется — ошибка черновика, иначе — сохранённой формулы или загрузки
+  // Пока поле редактируется — ошибка черновика, иначе — сохранённой формулы или загрузки.
+  // Ошибка компиляции сохранённой формулы показывается всегда, поэтому устаревший отчёт
+  // процессора не может её затереть (контроллер отдаёт только отчёт текущей версии).
   _error = computed(() => {
     const draft = this._draft.value;
     const result = draft !== null ? compile(draft) : this._compiled.value;
@@ -110,25 +113,11 @@ export default class extends BaseNode {
     this._error.value && <div className={s.expressionError}>{this._error.value}</div>
   ));
 
-  // Ядро, которое должно играть; уходит в процессор, как только тот загрузится
-  #kernel: string | null = null;
-  #node: AudioWorkletNode | null = null;
-  #sent = 0;
-
-  #send() {
-    if (!this.#node || this.#kernel === null)
-      return;
-
-    this.#node.port.postMessage({ kernel: this.#kernel, id: ++this.#sent });
-  }
-
-  async #start(version: number) {
-    try {
+  // Горячая замена ядра: версии формул, отбраковка устаревших отчётов, защита от гонок
+  // запуска/остановки процессора.
+  #controller = new KernelController({
+    start: async () => {
       const name = await processor();
-
-      if (version !== this.#version)
-        return;
-
       const node = new AudioWorkletNode(ctx, name, {
         numberOfInputs: 0,
         numberOfOutputs: 1,
@@ -140,55 +129,38 @@ export default class extends BaseNode {
         pipe(node, this.#out),
       );
 
-      node.port.onmessage = ({ data }) => {
-        // Ответ на устаревшее ядро не интересен
-        if (data?.id !== this.#sent)
-          return;
-
-        if (!data.ok) console.error(data.error);
-        this._loadError.value = data.ok ? '' : 'Failed to load the compiled expression';
+      // Адаптер DOM MessagePort → минимальный порт контроллера
+      const port: WorkletPort = {
+        postMessage: message => node.port.postMessage(message),
+        onmessage: null,
       };
+      node.port.onmessage = event => port.onmessage?.({ data: event.data });
 
-      this.#node = node;
-      this.#stopNode = () => {
-        node.port.onmessage = null;
-        unwire();
-        node.port.postMessage(STOP_MESSAGE);
+      return {
+        node: { port },
+        dispose: unwire,
+        detach: () => { node.port.onmessage = null; },
       };
-
-      this.#send();
-    } catch (error) {
-      if (version !== this.#version)
-        return;
-
-      console.error(error);
-      this._loadError.value = 'Failed to load the expression processor';
-    }
-  }
-
-  #stopNode: (() => void) | null = null;
+    },
+    onError: error => { this._loadError.value = error; },
+    onStartError: error => { this._loadError.value = error; },
+  });
 
   _connect = () => {
-    const version = ++this.#version;
-    this.#start(version);
+    this.#controller.connect();
 
     return dispose(
       effect(() => {
         const result = this._compiled.value;
 
-        // С ошибкой разбора продолжает играть последняя рабочая формула
+        // С ошибкой разбора продолжает играть последняя рабочая формула:
+        // новая версия не публикуется, процессор сохраняет ранее установленное ядро
         if (!result.ok)
           return;
 
-        this.#kernel = result.kernel;
-        this.#send();
+        this.#controller.publish(result.kernel);
       }),
-      () => {
-        this.#version++;
-        this.#stopNode?.();
-        this.#stopNode = null;
-        this.#node = null;
-      },
+      () => this.#controller.disconnect(STOP_MESSAGE),
     );
   };
 

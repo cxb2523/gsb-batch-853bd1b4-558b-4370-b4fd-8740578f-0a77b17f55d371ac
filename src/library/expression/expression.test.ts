@@ -255,7 +255,11 @@ describe('generated code', () => {
 
 describe('expression processor', () => {
   type Processor = {
-    port: { onmessage: ((event: { data: unknown; }) => void) | null; postMessage(data: unknown): void; };
+    port: {
+      onmessage: ((event: { data: unknown; }) => void) | null;
+      postMessage(data: unknown): void;
+      messages: unknown[];
+    };
     process(inputs: unknown[], outputs: Float32Array[][], parameters: Record<string, Float32Array>): boolean;
   };
 
@@ -266,7 +270,7 @@ describe('expression processor', () => {
     const registered: Record<string, new (options?: unknown) => Processor> = {};
 
     class AudioWorkletProcessor {
-      port = { onmessage: null, postMessage: () => { } };
+      port = { onmessage: null, postMessage(data: unknown) { this.messages.push(data); }, messages: [] as unknown[] };
     }
 
     run(
@@ -278,7 +282,7 @@ describe('expression processor', () => {
 
     expect(Object.keys(registered)).toEqual(['ExpressionTest']);
     const processor = new registered.ExpressionTest();
-    processor.port.onmessage!({ data: { kernel: result.kernel } });
+    processor.port.onmessage!({ data: { kernel: result.kernel, version: 1 } });
     return processor;
   };
 
@@ -326,9 +330,53 @@ describe('expression processor', () => {
     const out = [new Float32Array(2)];
 
     processor.process([], [out], params());
-    processor.port.onmessage!({ data: { kernel: (compile('y1 * 10') as { kernel: string; }).kernel } });
+    processor.port.onmessage!({ data: { kernel: (compile('y1 * 10') as { kernel: string; }).kernel, version: 2 } });
     processor.process([], [out], params());
     expect([...out[0]]).toEqual([20, 200]);
+  });
+
+  it('echoes the version in every load report', () => {
+    const processor = load('1');
+
+    expect(processor.port.messages).toEqual([{ ok: true, version: 1 }]);
+
+    const kernel = (compile('a') as { kernel: string; }).kernel;
+    processor.port.onmessage!({ data: { kernel, version: 7 } });
+    expect(processor.port.messages.at(-1)).toEqual({ ok: true, version: 7 });
+  });
+
+  it('keeps the previous kernel and y1 when a new kernel fails to load', () => {
+    const processor = load('y1 + 1');
+    const out = [new Float32Array(3)];
+
+    processor.process([], [out], params());
+    expect([...out[0]]).toEqual([1, 2, 3]);
+
+    // Недоверенное/битое ядро: Function бросает, старое ядро остаётся на месте
+    processor.port.onmessage!({ data: { kernel: '(((', version: 2 } });
+    expect(processor.port.messages.at(-1)).toMatchObject({ ok: false, version: 2 });
+
+    // Ряд y1 продолжается с того же места, играет прежняя формула y1 + 1
+    processor.process([], [out], params());
+    expect([...out[0]]).toEqual([4, 5, 6]);
+
+    // Исправленное ядро встаёт и продолжает ряд y1: 6 * 10 = 60, затем 600, 6000
+    processor.port.onmessage!({
+      data: { kernel: (compile('y1 * 10') as { kernel: string; }).kernel, version: 3 },
+    });
+    processor.process([], [out], params());
+    expect([...out[0]]).toEqual([60, 600, 6000]);
+  });
+
+  it('ignores kernel messages without an integer version', () => {
+    const processor = load('1');
+    const messagesBefore = processor.port.messages.length;
+
+    processor.port.onmessage!({ data: { kernel: (compile('a') as { kernel: string; }).kernel } });
+    processor.port.onmessage!({ data: { kernel: (compile('a') as { kernel: string; }).kernel, version: 1.5 } });
+    processor.port.onmessage!({ data: { kernel: 42, version: 2 } });
+
+    expect(processor.port.messages).toHaveLength(messagesBefore);
   });
 
   it('rejects unsafe processor names', () => {

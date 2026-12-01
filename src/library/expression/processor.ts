@@ -1,9 +1,20 @@
 // Исходник единственного процессора Expression. Ядро из buildKernel приходит сообщением
-// { kernel } и собирается внутри worklet — новая формула не регистрирует новый процессор.
+// { kernel, version } и собирается внутри worklet — новая формула не регистрирует новый процессор.
 // Только доверенный код: ядро из генератора, имя процессора из счётчика.
 
 export const PROCESSOR_INPUTS = ['a', 'b', 'c', 'd'] as const;
 export const STOP_MESSAGE = '[STOP]';
+
+// Сообщение с новым ядром: монотонно возрастающий номер формулы
+export type KernelMessage = {
+  kernel: string;
+  version: number;
+};
+
+// Ответ процессора: версия ядра, к которой он относится
+export type KernelReport =
+  | { ok: true; version: number; }
+  | { ok: false; version: number; error: string; };
 
 export const processorSource = (name: string) => {
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name))
@@ -22,6 +33,7 @@ registerProcessor(${JSON.stringify(name)}, class extends AudioWorkletProcessor {
 
   running = true;
   kernel = null;
+  // Состояние обратной связи y1 живёт между заменами ядра: новая формула продолжает ряд
   y1 = 0;
 
   constructor(options) {
@@ -34,13 +46,18 @@ registerProcessor(${JSON.stringify(name)}, class extends AudioWorkletProcessor {
         return;
       }
 
-      if (data && typeof data.kernel === 'string') {
+      if (data && typeof data.kernel === 'string' && Number.isInteger(data.version)) {
+        // Собираем новое ядро во временную переменную: при ошибке старое продолжает играть
+        let next;
         try {
-          this.kernel = new Function('return ' + data.kernel)();
-          this.port.postMessage({ ok: true, id: data.id });
+          next = new Function('return ' + data.kernel)();
         } catch (error) {
-          this.port.postMessage({ ok: false, id: data.id, error: String(error) });
+          this.port.postMessage({ ok: false, version: data.version, error: String(error) });
+          return;
         }
+
+        this.kernel = next;
+        this.port.postMessage({ ok: true, version: data.version });
       }
     };
   }
