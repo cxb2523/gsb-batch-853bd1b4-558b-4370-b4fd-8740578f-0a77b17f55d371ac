@@ -130,6 +130,11 @@ export class OPL2 {
     for (let i = 0; i < count; i++) out[i] = this.sample();
   }
 
+  /** The channels the chip currently considers keyed on. Test support for voice-lifecycle checks. */
+  keyedOnChannels(): number[] {
+    return this.channels.flatMap((c, i) => (c.keyOn ? [i] : []));
+  }
+
   sample(): number {
     this.egTimer++;
     this.lfo++;

@@ -62,4 +62,50 @@ describe.skipIf(!existsSync(file))('sound output', () => {
     expect(peak).toBeGreaterThan(0.02);                     // the title song is actually playing
     vi.unstubAllGlobals();
   });
+
+  it('drives the engine pause and resume through the audio clock without stopping the song', () => {
+    const ctx = new FakeContext();
+    vi.stubGlobal('AudioContext', function (this: unknown) { return ctx; });
+    const out = new SoundOutput(new Uint8Array(readFileSync(file)));
+    out.start();
+    out.setSong(1);
+    out.engine(0, 0x30, true);
+    for (let i = 0; i < 10; i++) { ctx.currentTime += 0.05; out.pump(); }   // let the audio thread tick
+    expect(out.driver.engineVoiceCount).toBe(1);
+    expect(out.songPlaying(1)).toBe(true);
+
+    out.pauseEngines();                                     // applied straight away, not on a queued tick
+    expect(out.driver.engineVoiceCount).toBe(0);
+    expect(out.songPlaying(1)).toBe(true);                  // the song the pump keeps rendering survives
+    for (let i = 0; i < 10; i++) { ctx.currentTime += 0.05; out.pump(); }
+    expect(out.driver.engineVoiceCount).toBe(0);
+
+    out.resumeEngines();
+    out.engine(0, 0x50, true);                              // the first frame after the pause
+    for (let i = 0; i < 10; i++) { ctx.currentTime += 0.05; out.pump(); }
+    expect(out.driver.engineVoiceCount).toBe(1);
+    expect(out.songPlaying(1)).toBe(true);
+    vi.unstubAllGlobals();
+  });
+
+  it('stopAll on the output releases the engine voices on the next audio tick and a re-attack works', () => {
+    const ctx = new FakeContext();
+    vi.stubGlobal('AudioContext', function (this: unknown) { return ctx; });
+    const out = new SoundOutput(new Uint8Array(readFileSync(file)));
+    out.start();
+    out.engine(0, 0x30, true);
+    for (let i = 0; i < 10; i++) { ctx.currentTime += 0.05; out.pump(); }
+    expect(out.driver.engineVoiceCount).toBe(1);
+
+    out.stopAll();
+    for (let i = 0; i < 10; i++) { ctx.currentTime += 0.05; out.pump(); }   // the deferred ah=6 runs here
+    expect(out.driver.engineVoiceCount).toBe(0);
+    expect(out.isPlaying(0x40)).toBe(false);
+
+    out.engine(0, 0x55, true);
+    for (let i = 0; i < 10; i++) { ctx.currentTime += 0.05; out.pump(); }
+    expect(out.isPlaying(0x40)).toBe(true);
+    expect(out.driver.engineVoiceCount).toBe(1);
+    vi.unstubAllGlobals();
+  });
 });

@@ -298,6 +298,8 @@ async function main(): Promise<void> {
   let frame: Uint8Array | undefined;
   let ticks = 0, steps = 0, acc = 0, last = performance.now();
   let stepsPerFrame = 1, ticksPerFrame = 3;
+  // Whether sound.pauseEngines() has parked the current race's engine notes; reset when the race ends.
+  let enginesPaused = false;
 
   /** `fb` may be narrower than the canvas (the menus and the intro always are): centre it. */
   const present = (fb: Uint8Array, fbW = 320, fbH = 200): void => {
@@ -335,6 +337,7 @@ async function main(): Promise<void> {
       characters: [ds.r16(0x2668), ds.r16(0x266A), ds.r16(0x266C), ds.r16(0x266E)], viewport: VIEWPORT,
     }, ds);
     sound?.stopVoices();                               // fn 11aa: the song stops for the race
+    enginesPaused = false;
     palette = paletteToRgba(decodePalette(assets.palette));
     race = new Race(ds, VIEWPORT);
     race.devices = devices;
@@ -415,6 +418,12 @@ async function main(): Promise<void> {
   function stepRaceFrame(now: number): 'running' | 'over' | 'error' {
     acc += Math.min(0.1, (now - last) / 1000); last = now;
     if (race!.paused) {                                  // the tick counters keep running while paused
+      if (!enginesPaused) {
+        // fn 35f0: the original parks the engines by zeroing the cars' speeds; the page instead releases
+        // the held OPL engine voices directly, so the song and the effects queue are not disturbed.
+        sound?.pauseEngines();
+        enginesPaused = true;
+      }
       while (acc >= TICK) {
         acc -= TICK;
         ticks++;
@@ -425,6 +434,10 @@ async function main(): Promise<void> {
         pausedFrame();
       }
       return 'running';
+    }
+    if (enginesPaused) {                                  // the pause ended: notes restart at the current pitch
+      sound?.resumeEngines();
+      enginesPaused = false;
     }
     try {
       while (acc >= TICK * ticksPerFrame) {
@@ -437,6 +450,7 @@ async function main(): Promise<void> {
           if (race!.paused) { pausedFrame(); return 'running'; }   // fn 35f0: the page drives the pause
           if (race!.over) {
             race = undefined; renderer = undefined;
+            enginesPaused = false;
             sound?.stopAll();                          // fn 3104: silence at the end of a race
             ds.w8(0x107E, 0);
             palette = frontPalette;

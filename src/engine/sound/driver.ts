@@ -73,6 +73,7 @@ export class SoundDriver {
   private readonly music = new Uint8Array(QUEUE_LEN);       // ah=8
   private stopEverything = false;                           // ah=6, done on the next tick
   private stopChannels = false;                             // ah=7
+  private enginesPaused = false;                            // port only: the race is on its pause screen
   private musicRate = 0; private musicAccum = 0;            // 16.16 sequencer ticks per game tick
   private effectRate = 0; private effectAccum = 0;                                      // [125b]: the sound ah=9 reports on
 
@@ -107,7 +108,7 @@ export class SoundDriver {
     }
     this.musicRate = this.dword(MUSIC_RATE); this.musicAccum = this.word(MUSIC_ACCUM);
     this.effectRate = this.dword(EFFECT_RATE_AT); this.effectAccum = this.word(EFFECT_ACCUM);
-    this.stopEverything = false; this.stopChannels = false;
+    this.stopEverything = false; this.stopChannels = false; this.enginesPaused = false;
   }
 
   /** The same region as `loadState` reads, with the TypeScript-side state written back into it. */
@@ -202,6 +203,12 @@ export class SoundDriver {
       this.effects.fill(0);
       this.silence();
       for (const s of this.slots) { s.state = 0; s.sound = 0; }
+      // The four engine records live in the driver image, not in the slot state above, so the silence does
+      // not reach them. Leave every record at its end-of-sequence command: a record still carrying 0x98
+      // would loop for ever if anything started it before fn 7b46 rewrote it, and a stale record must never
+      // hold a channel after stopAll (the next engine() call restores 0x98 before requeueing the sound).
+      for (let car = 0; car < 4; car++) this.data[ENGINE_RECORDS + car * ENGINE_LEN + 0x0C] = 0x91;
+      this.enginesPaused = false;
       this.stopEverything = false; this.data[CURRENT_SONG] = 0;
     }
     if (this.stopChannels) {                                 // fn 084a: only the song's own tracks
@@ -263,7 +270,43 @@ export class SoundDriver {
     const at = ENGINE_RECORDS + car * ENGINE_LEN;
     this.data[at + 0x0A] = pitch & 0xFF;
     this.data[at + 0x0C] = running ? 0x98 : 0x91;
-    if (running && !this.isPlaying(0x40 + car)) this.play(0x40 + car);
+    // While the race is on its pause screen the engine voices are parked: a note queued here would take a
+    // channel the music may want and come back sounding when the race resumes. resumeEngines() clears this.
+    if (running && !this.enginesPaused && !this.isPlaying(0x40 + car)) this.play(0x40 + car);
+  }
+
+  /**
+   * Port only: park every engine voice (the sound numbers 0x40 and up) for a race pause. Each one is keyed
+   * off and its slot freed, but the song's tracks (state 1) and ordinary effects (state 2, sound < 0x40)
+   * keep playing, and neither request queue is touched. Takes effect immediately; the audio thread's next
+   * tick then has no engine slot left to advance.
+   */
+  pauseEngines(): void {
+    this.enginesPaused = true;
+    for (const s of this.slots) {
+      if (s.state !== 0 && s.sound >= 0x40) {
+        this.keyOff(s);
+        s.state = 0; s.sound = 0;
+      }
+    }
+    for (let i = 0; i < this.effects.length; i++) {
+      if (this.effects[i]! >= 0x40) this.effects[i] = 0;
+    }
+  }
+
+  /** Port only: the race runs again. Engine voices restart on the next engine() call, at the current pitch. */
+  resumeEngines(): void { this.enginesPaused = false; }
+
+  /** How many of the sixteen slots currently hold an engine voice (sound numbers 0x40 and up). */
+  get engineVoiceCount(): number {
+    return this.slots.reduce((n, s) => n + (s.state !== 0 && s.sound >= 0x40 ? 1 : 0), 0);
+  }
+
+  /** The OPL channels the engine voices currently hold, by sound number. Test support for lifecycle checks. */
+  engineChannels(): ReadonlyMap<number, number> {
+    const out = new Map<number, number>();
+    for (const s of this.slots) if (s.state !== 0 && s.sound >= 0x40) out.set(s.sound, s.chan);
+    return out;
   }
 
   /** fn 0704 / 089e: start everything the queue asked for, then empty it. */

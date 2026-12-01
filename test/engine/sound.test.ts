@@ -34,6 +34,14 @@ describe.skipIf(!have)('sound driver', () => {
     return { d, log };
   }
 
+  /** A driver wired at the real OPL2 chip, so the keyed-on channel state can be read back directly. */
+  function bootWithChip(): { d: SoundDriver; opl: OPL2 } {
+    const opl = new OPL2();
+    const d = new SoundDriver(image, opl);
+    d.init();
+    return { d, opl };
+  }
+
   it('the reset writes the registers the shadow already claims', () => {
     const log = new Log();
     const d = new SoundDriver(image, log);
@@ -150,5 +158,68 @@ describe.skipIf(!have)('sound driver', () => {
     for (let tick = 0; tick < 300; tick++) d.tick();
     expect(d.isPlaying(0x40)).toBe(true);                 // command 0x98 sends it back to the loop point
     expect(log.writes.some(([r]) => r >= 0xA0 && r < 0xA9)).toBe(true);
+  });
+
+  it('stopAll releases the engine voices by the next tick and the same car can re-attack', () => {
+    const { d, opl } = bootWithChip();
+    d.engine(0, 0x30, true);
+    d.engine(1, 0x40, true);
+    d.tick();
+    expect(d.engineVoiceCount).toBe(2);
+    d.stopAll();
+    d.tick();
+    expect(d.engineVoiceCount).toBe(0);
+    expect(d.isPlaying(0x40)).toBe(false);
+    expect(d.isPlaying(0x41)).toBe(false);
+    expect(opl.keyedOnChannels()).toEqual([]);           // the silence list keyed every channel off
+    // the records are parked at end-of-sequence, then engine() restores the loop and restarts the note
+    d.engine(0, 0x55, true);
+    d.tick();
+    expect(d.isPlaying(0x40)).toBe(true);
+    expect(d.engineVoiceCount).toBe(1);
+  });
+
+  it('pause parks only the engine voices and resume restarts the note at the current pitch', () => {
+    const { d, opl } = bootWithChip();
+    d.setSong(1);
+    d.tick();
+    expect(d.songPlaying(1)).toBe(true);
+    d.engine(0, 0x30, true);
+    d.play(1);
+    d.tick();
+    expect(d.engineVoiceCount).toBe(1);
+    const engineChan = d.engineChannels().get(0x40)!;
+
+    d.pauseEngines();
+    expect(d.engineVoiceCount).toBe(0);
+    expect(d.isPlaying(0x40)).toBe(false);
+    expect(d.songPlaying(1)).toBe(true);                 // the song keeps playing through the pause
+    expect(d.isPlaying(1)).toBe(true);                   // and the queued effect was not touched
+    expect(opl.keyedOnChannels()).not.toContain(engineChan);
+    for (let tick = 0; tick < 20; tick++) d.tick();
+    expect(d.engineVoiceCount).toBe(0);
+    expect(d.songPlaying(1)).toBe(true);
+
+    d.resumeEngines();
+    d.engine(0, 0x50, true);
+    d.tick();
+    expect(d.isPlaying(0x40)).toBe(true);                // back on, bent to the pitch the car now has
+    expect(d.engineVoiceCount).toBe(1);
+  });
+
+  it('setSong reclaims the channels an engine voice held', () => {
+    const { d } = boot();
+    d.engine(0, 0x30, true);
+    d.engine(1, 0x30, true);
+    d.tick();
+    expect(d.engineVoiceCount).toBe(2);
+    d.setSong(2);
+    d.tick();
+    expect(d.engineVoiceCount).toBe(0);                  // startSong keyed the engines off for the tracks
+    expect(d.songPlaying(2)).toBe(true);
+    d.engine(2, 0x30, true);                             // engines still work under the new song
+    d.tick();
+    expect(d.isPlaying(0x42)).toBe(true);
+    expect(d.engineVoiceCount).toBe(1);
   });
 });

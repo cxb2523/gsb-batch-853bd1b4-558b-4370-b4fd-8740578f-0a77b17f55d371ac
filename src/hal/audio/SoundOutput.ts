@@ -76,4 +76,12 @@ export class SoundOutput implements SoundPort {
   stopAll(): void { this.driver.stopAll(); }
   stopVoices(): void { this.driver.stopVoices(); }
   engine(car: number, pitch: number, running: boolean): void { this.driver.engine(car, pitch, running); }
+
+  /**
+   * Race pause, port only: release the held engine notes without touching the song or the queued sound
+   * effects. The driver keeps ticking on the audio clock, so music carries on while the pause screen is up.
+   */
+  pauseEngines(): void { this.driver.pauseEngines(); }
+  /** Undo pauseEngines(): the next engine() call restarts each car's note at its current pitch. */
+  resumeEngines(): void { this.driver.resumeEngines(); }
 }
