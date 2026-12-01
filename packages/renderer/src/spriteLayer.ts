@@ -543,12 +543,15 @@ export class SpriteLayer {
 
   /**
    * Re-upload atlas `i`'s `image` on the next frame. Call it after repainting a canvas that is
-   * used as `image`; sources that never change need no call.
+   * used as `image`; sources that never change need no call. The cached alpha mask and opaque
+   * bounds of that atlas are dropped too, so picking reads the repainted pixels (and frame sizes).
    */
   markAtlasDirty(i = 0): void {
     const a = this.atlases[i]
     if (!a) return
     a.imageVersion = (a.imageVersion ?? 0) + 1
+    // Picking must follow the new pixels: drop this atlas's mask and its per-frame opaque bounds.
+    this._masks.delete(a)
     this._repack = true
     this.changed()
   }
@@ -755,7 +758,11 @@ export class SpriteLayer {
     }
   }
 
-  /** Forget cached atlas alpha masks and opaque bounds (call after repainting a dynamic canvas atlas). */
+  /**
+   * Forget cached atlas alpha masks and opaque bounds for every atlas. Repainting an `image`
+   * canvas and calling {@link markAtlasDirty} already invalidates that one atlas; use this for
+   * repaint paths that bypass it (e.g. a dynamic canvas repainted without `markAtlasDirty`).
+   */
   invalidateHitMasks(): void {
     this._masks.clear()
   }

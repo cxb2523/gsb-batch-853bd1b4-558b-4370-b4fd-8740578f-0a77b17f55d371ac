@@ -109,4 +109,41 @@ describe('a 404 image is not re-requested every frame', () => {
     failingFrames(120)
     expect(console.warn).toHaveBeenCalledTimes(1)
   })
+
+  it('a SpriteLayer atlas src picks normally once its image finishes loading', () => {
+    const { rs, world, frame } = setup()
+    // The loaded image is 8x8 with alpha 0 on the left half and 255 on the right half.
+    const px = new Uint8ClampedArray(8 * 8 * 4)
+    for (let y = 0; y < 8; y++) for (let x = 4; x < 8; x++) px[(y * 8 + x) * 4 + 3] = 255
+    const createElement = document.createElement.bind(document)
+    vi.spyOn(document, 'createElement').mockImplementation((tag: string) => {
+      const el = createElement(tag)
+      if (tag === 'canvas')
+        Object.defineProperty(el, 'getContext', {
+          configurable: true,
+          value: () => ({ drawImage() {}, getImageData: () => ({ data: px }) }),
+        })
+      return el
+    })
+
+    const layer = new SpriteLayer({ src: '/atlas.png', anchorX: 0, anchorY: 0 })
+    layer.add(0, 0, 8, 8, 0, 7)
+    rs.addSpriteLayer(layer)
+
+    // Still loading: no mask can be read; alpha picking falls back to the whole quad instead of failing.
+    frame(2)
+    expect(layer.pickIndex(2, 4, { alpha: 10 })).toBe(0)
+    expect(layer.pick(6, 4, { alpha: 10 })).toBe(7)
+
+    // Finish the load: the mask is read on the next pick and the transparent texel now misses.
+    const img = FakeImage.all.find((i) => i.src === '/atlas.png')!
+    img.complete = true
+    img.naturalWidth = 8
+    img.naturalHeight = 8
+    img.onload?.()
+    frame(1)
+    expect(layer.pickIndex(2, 4, { alpha: 10 })).toBe(-1)
+    expect(layer.pickIndex(6, 4, { alpha: 10 })).toBe(0)
+    expect(layer.pickId(6, 4, { alpha: 10 })).toBe(7)
+  })
 })

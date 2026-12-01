@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { SpriteLayer, SPRITE_FLIP_X, SPRITE_HIDDEN, NO_SPRITE } from '../spriteLayer'
+import { frameRect } from '../spritePick'
 
-afterEach(() => vi.restoreAllMocks())
+afterEach(() => {
+  vi.restoreAllMocks()
+  canvasMockInstalled = false
+})
 
 /** A 2x1 grid atlas image (cells 16x16): cell 0 opaque only in its top-left 8x8, cell 1 fully opaque. */
 function maskedImage() {
@@ -158,4 +162,185 @@ describe('SpriteLayer picking', () => {
     expect(l.pickIndex(4895, -5)).toBe(-1)
     expect(l.pickIndex(100, 90)).toBe(0)
   })
+
+  it('rebuilds the alpha mask after markAtlasDirty, so picking follows the repainted pixels', () => {
+    const { canvas, paint } = repaintableAtlas(16, 16)
+    // Frame 0 starts fully transparent in its right half.
+    paint((a, width) => {
+      a.fill(0)
+      for (let py = 0; py < 16; py++) for (let px = 0; px < width / 2; px++) a[py * width + px] = 255
+    })
+    const l = new SpriteLayer({ image: canvas, anchorX: 0, anchorY: 0 })
+    l.add(0, 0, 16, 16, 0, 1)
+    expect(l.pickIndex(12, 8, { alpha: 10 })).toBe(-1)
+    expect(l.pickIndex(4, 8, { alpha: 10 })).toBe(0)
+    // Repaint without markAtlasDirty: the cached mask still reports the old transparency.
+    paint((a, width) => {
+      a.fill(255)
+      for (let py = 0; py < 16; py++) for (let px = 0; px < width / 2; px++) a[py * width + px] = 0
+    })
+    expect(l.pickIndex(12, 8, { alpha: 10 })).toBe(-1)
+    l.markAtlasDirty()
+    // The mask is rebuilt from the new pixels: the right half is opaque now, the left transparent.
+    expect(l.pickIndex(12, 8, { alpha: 10 })).toBe(0)
+    expect(l.pickIndex(4, 8, { alpha: 10 })).toBe(-1)
+    expect(l.pickAll(12, 8, { alpha: 10 })).toEqual([1])
+    expect(l.pickAll(4, 8, { alpha: 10 })).toEqual([])
+  })
+
+  it('drops cached opaque bounds along with the mask when an atlas is marked dirty', () => {
+    const { canvas, paint } = repaintableAtlas(16, 16)
+    paint((a) => a.fill(0))
+    const l = new SpriteLayer({ image: canvas, hit: 'opaque', anchorX: 0, anchorY: 0 })
+    l.add(0, 0, 16, 16, 0, 1)
+    expect(l.pickIndex(8, 8)).toBe(-1) // nothing opaque: whole frame is unhittable
+    paint((a) => a.fill(255))
+    l.markAtlasDirty()
+    expect(l.pickIndex(8, 8)).toBe(0) // bounds rebuilt from the new pixels
+  })
+
+  it('alpha picking uses the spacing/margin grid rect, the same rect the draw UVs are built from', () => {
+    const W = 70
+    const H = 40
+    const atlasCanvas = repaintableAtlas(W, H)
+    // Mirror the GL test grid: margin 3, spacing 2, 16x16 cells. Opaque texels only in cell 1.
+    atlasCanvas.paintCell(1, 255)
+    const atlas = {
+      image: atlasCanvas.canvas,
+      frameWidth: 16,
+      frameHeight: 16,
+      frameSpacing: 2,
+      frameMargin: 3,
+    }
+    const l = new SpriteLayer({ ...atlas, anchorX: 0, anchorY: 0 })
+    l.add(0, 0, 16, 16, 1, 1)
+    // frameRect must reproduce the GL grid math (origin + (f % cols) * step on a 70px texture).
+    const sp = 2
+    const mg = 3
+    const cols = Math.max(1, Math.floor((W - 2 * mg + sp) / (16 + sp)))
+    const fr = { x: 0, y: 0, w: 0, h: 0 }
+    expect(frameRect(atlas, 1, W, H, fr)).toBe(true)
+    expect([fr.x, fr.y, fr.w, fr.h]).toEqual([mg + 1 * (16 + sp), mg, 16, 16])
+    expect(cols).toBe(3)
+    // World (1,1) maps to texture (22,4): an opaque texel of cell 1 -> a hit; frame 0 stays empty.
+    expect(l.pickIndex(1, 1, { alpha: 10 })).toBe(0)
+    const other = new SpriteLayer({ ...atlas, anchorX: 0, anchorY: 0 })
+    other.add(0, 0, 16, 16, 0, 1)
+    expect(other.pickIndex(1, 1, { alpha: 10 })).toBe(-1)
+  })
+
+  it('does not cache a miss: an unloaded then unreadable then readable atlas picks once it loads', () => {
+    const { canvas, setReadable, paint } = repaintableAtlas(8, 8)
+    setReadable(false)
+    const l = new SpriteLayer({ image: canvas, anchorX: 0, anchorY: 0 })
+    l.add(0, 0, 8, 8, 0, 1)
+    // Not readable yet: alpha tests cannot run, so the quad stays hittable instead of caching a mask.
+    expect(l.pickIndex(4, 4, { alpha: 10 })).toBe(0)
+    setReadable(false) // still unreadable on the next call: again no cached failure
+    expect(l.pickIndex(4, 4, { alpha: 10 })).toBe(0)
+    setReadable(true)
+    paint((a) => a.fill(0))
+    expect(l.pickIndex(4, 4, { alpha: 10 })).toBe(-1) // mask read on first chance
+    paint((a) => a.fill(255))
+    expect(l.pickIndex(4, 4, { alpha: 10 })).toBe(-1) // same source object: pixels are cached
+    l.markAtlasDirty()
+    expect(l.pickIndex(4, 4, { alpha: 10 })).toBe(0)
+  })
+
+  it('markAtlasDirty only invalidates the named atlas', () => {
+    const a0 = repaintableAtlas(8, 8)
+    const a1 = repaintableAtlas(8, 8)
+    a0.paint((a) => a.fill(255))
+    a1.paint((a) => a.fill(200))
+    const l = new SpriteLayer({
+      atlases: [
+        { image: a0.canvas, frameWidth: 8, frameHeight: 8 },
+        { image: a1.canvas, frameWidth: 8, frameHeight: 8 },
+      ],
+      anchorX: 0,
+      anchorY: 0,
+    })
+    l.add(0, 0, 8, 8, 0, 1)
+    const j = l.add(20, 0, 8, 8, 0, 2)
+    l.atlas[j] = 1
+    // Distinct alpha levels with a threshold between them prove each mask read its own atlas.
+    expect(l.pickIndex(4, 4, { alpha: 220 })).toBe(0)
+    expect(l.pickIndex(24, 4, { alpha: 220 })).toBe(-1)
+    expect(l.pickIndex(24, 4, { alpha: 10 })).toBe(j)
+    // Repaint both atlases transparent, but only mark atlas 0 dirty.
+    a0.paint((a) => a.fill(0))
+    a1.paint((a) => a.fill(0))
+    l.markAtlasDirty(0)
+    expect(l.pickIndex(4, 4, { alpha: 10 })).toBe(-1) // atlas 0 rebuilt from the new pixels
+    expect(l.pickIndex(24, 4, { alpha: 10 })).toBe(j) // atlas 1 keeps its cached mask
+  })
 })
+
+/**
+ * A canvas-like atlas whose pixels the test can repaint. `readAtlasMask` reads it through
+ * document.createElement('canvas'); one shared mock serves every atlas, dispatching by the
+ * source drawn onto the scratch canvas, so several repaintable atlases coexist in one test.
+ */
+interface FakeAtlasState {
+  alpha: Uint8ClampedArray
+  w: number
+  h: number
+  unreadable: boolean
+}
+
+const atlasStates = new WeakMap<object, FakeAtlasState>()
+let canvasMockInstalled = false
+
+function installAtlasCanvasMock(): void {
+  if (canvasMockInstalled) return
+  canvasMockInstalled = true
+  const createElement = document.createElement.bind(document)
+  vi.spyOn(document, 'createElement').mockImplementation((tag: string) => {
+    const el = createElement(tag)
+    if (tag === 'canvas') {
+      let source: object | null = null
+      Object.defineProperty(el, 'getContext', {
+        configurable: true,
+        value: () => ({
+          drawImage(src: object) {
+            source = src
+          },
+          getImageData: (_x: number, _y: number, w: number, h: number) => {
+            const state = source ? atlasStates.get(source) : undefined
+            if (!state || state.unreadable) throw new Error('cross-origin or unreadable canvas')
+            const data = new Uint8ClampedArray(w * h * 4)
+            for (let i = 0; i < state.alpha.length && i < w * h; i++) data[i * 4 + 3] = state.alpha[i]
+            return { data }
+          },
+        }),
+      })
+    }
+    return el
+  })
+}
+
+function repaintableAtlas(w: number, h: number) {
+  installAtlasCanvasMock()
+  const state: FakeAtlasState = { alpha: new Uint8ClampedArray(w * h), w, h, unreadable: false }
+  const canvas = { width: w, height: h } as unknown as HTMLCanvasElement
+  atlasStates.set(canvas as unknown as object, state)
+  return {
+    canvas,
+    paint(fn: (a: Uint8ClampedArray, w: number, h: number) => void) {
+      fn(state.alpha, w, h)
+    },
+    /** Repaint one 16x16 grid cell (margin 3, spacing 2); pass `value` to fill it, else `fn` edits the cell. */
+    paintCell(cell: number, value: number | null, fn?: (local: Uint8ClampedArray) => void) {
+      const cols = Math.max(1, Math.floor((w - 6 + 2) / 18))
+      const cx = 3 + (cell % cols) * 18
+      const cy = 3 + Math.floor(cell / cols) * 18
+      const local = new Uint8ClampedArray(16 * 16)
+      if (value !== null) local.fill(value)
+      fn?.(local)
+      for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) state.alpha[(cy + y) * w + (cx + x)] = local[y * 16 + x]
+    },
+    setReadable(v: boolean) {
+      state.unreadable = !v
+    },
+  }
+}

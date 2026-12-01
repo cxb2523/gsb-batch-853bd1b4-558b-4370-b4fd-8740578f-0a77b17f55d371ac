@@ -1,4 +1,4 @@
-import type { LayerAtlas, SpriteLayer } from './spriteLayer'
+import type { AtlasFrame, LayerAtlas, SpriteLayer } from './spriteLayer'
 import type { TintCache } from './canvas2dTint'
 
 // Copies of the flag values in spriteLayerFlags.ts (a test keeps them equal). Importing them would
@@ -40,9 +40,16 @@ export class SpriteLayerCanvasRenderer {
   instances = 0
   private readonly kind = new Uint8Array(MAX_LAYER_ATLASES)
   private readonly src: (LayerSource | null)[] = new Array(MAX_LAYER_ATLASES).fill(null)
+  /** Frame-table atlases: explicit source rects indexed by sprite `frame`. */
+  private readonly tables: (AtlasFrame[] | undefined)[] = new Array(MAX_LAYER_ATLASES)
+  // Grid atlases (no frame table): the same origin/step/cell math the WebGL path packs UVs with.
   private readonly cols = new Int32Array(MAX_LAYER_ATLASES)
   private readonly fw = new Float32Array(MAX_LAYER_ATLASES)
   private readonly fh = new Float32Array(MAX_LAYER_ATLASES)
+  private readonly stepX = new Float32Array(MAX_LAYER_ATLASES)
+  private readonly stepY = new Float32Array(MAX_LAYER_ATLASES)
+  private readonly originX = new Float32Array(MAX_LAYER_ATLASES)
+  private readonly originY = new Float32Array(MAX_LAYER_ATLASES)
 
   constructor(private readonly tints: TintCache) {}
 
@@ -74,16 +81,25 @@ export class SpriteLayerCanvasRenderer {
       this.src[a] = r
       this.kind[a] = r ? 1 : 0
       if (r) {
+        this.tables[a] = at.frames
         const fw = at.frameWidth ?? 0
         const fh = at.frameHeight ?? 0
-        if (fw > 0 && fh > 0) {
-          this.fw[a] = fw
-          this.fh[a] = fh
-          this.cols[a] = at.frameColumns ?? Math.max(1, Math.floor(r.width / fw))
-        } else {
+        if (at.frames !== undefined || !(fw > 0 && fh > 0)) {
+          // Frame tables carry their own rects; frameless atlases are one whole-texture frame.
           this.fw[a] = r.width
           this.fh[a] = r.height
           this.cols[a] = 1
+          this.stepX[a] = this.stepY[a] = this.originX[a] = this.originY[a] = 0
+        } else {
+          const sp = at.frameSpacing ?? 0
+          const mg = at.frameMargin ?? 0
+          this.fw[a] = fw
+          this.fh[a] = fh
+          this.cols[a] = at.frameColumns ?? Math.max(1, Math.floor((r.width - 2 * mg + sp) / (fw + sp)))
+          this.stepX[a] = fw + sp
+          this.stepY[a] = fh + sp
+          this.originX[a] = mg
+          this.originY[a] = mg
         }
       }
     }
@@ -162,16 +178,28 @@ export class SpriteLayerCanvasRenderer {
         ctx.fillRect(dx, dy, w, h)
       } else {
         const src = this.src[a]!
-        const fw = this.fw[a]
-        const fh = this.fh[a]
-        const cols = this.cols[a]
         const f = F[i]
-        const sx = (f % cols) * fw
-        const sy = Math.floor(f / cols) * fh
-        if (cr === 255 && cg === 255 && cb === 255) {
-          ctx.drawImage(src.image, sx, sy, fw, fh, dx, dy, w, h)
+        let sx: number
+        let sy: number
+        let sw: number
+        let sh: number
+        const table = this.tables[a]
+        if (table !== undefined) {
+          // Explicit frame table: take exactly the rect the WebGL path turns into UVs.
+          const fr = table[f]
+          if (fr === undefined) continue
+          ;[sx, sy, sw, sh] = [fr.x, fr.y, fr.w, fr.h]
         } else {
-          const t = this.tints.get(src.image, sx, sy, fw, fh, cr, cg, cb)
+          const cols = this.cols[a]
+          sx = this.originX[a] + (f % cols) * this.stepX[a]
+          sy = this.originY[a] + Math.floor(f / cols) * this.stepY[a]
+          sw = this.fw[a]
+          sh = this.fh[a]
+        }
+        if (cr === 255 && cg === 255 && cb === 255) {
+          ctx.drawImage(src.image, sx, sy, sw, sh, dx, dy, w, h)
+        } else {
+          const t = this.tints.get(src.image, sx, sy, sw, sh, cr, cg, cb)
           ctx.drawImage(t as CanvasImageSource, 0, 0, t.width, t.height, dx, dy, w, h)
         }
       }

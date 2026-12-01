@@ -303,6 +303,44 @@ describe('Canvas2DRenderSystem: SpriteLayer', () => {
     rs.update(world, 1 / 60)
     expect(draws(ops, 'fillRect')).toHaveLength(1)
   })
+
+  it('draws an explicit frame table from each frame rect, not a grid-derived cell', () => {
+    const img = fakeImage(64, 32)
+    const { rs, world, ops, layer } = layerWorld({
+      image: img,
+      frames: [
+        { x: 0, y: 0, w: 16, h: 32 },
+        { x: 32, y: 8, w: 32, h: 8 },
+      ],
+    })
+    layer.add(60, 40, 8, 8, 0)
+    layer.add(140, 40, 8, 8, 1)
+    layer.add(220, 40, 8, 8, 2) // no such frame: skipped, as on WebGL
+    rs.update(world, 1 / 60)
+    const d = draws(ops, 'drawImage')
+    expect(d).toHaveLength(2)
+    expect(d[0].args).toEqual([img, 0, 0, 16, 32, 56, 36, 8, 8])
+    expect(d[1].args).toEqual([img, 32, 8, 32, 8, 136, 36, 8, 8])
+  })
+
+  it('grid source rects honour frameSpacing and frameMargin like the WebGL UV math', () => {
+    const img = fakeImage(70, 40)
+    const { rs, world, ops, layer } = layerWorld({
+      image: img,
+      frameWidth: 16,
+      frameHeight: 16,
+      frameSpacing: 2,
+      frameMargin: 3,
+    })
+    layer.add(60, 40, 8, 8, 0)
+    layer.add(140, 40, 8, 8, 1)
+    layer.add(220, 40, 8, 8, 4) // 3 columns: second row, column 1
+    rs.update(world, 1 / 60)
+    const d = draws(ops, 'drawImage')
+    expect(d[0].args.slice(0, 5)).toEqual([img, 3, 3, 16, 16])
+    expect(d[1].args.slice(0, 5)).toEqual([img, 21, 3, 16, 16])
+    expect(d[2].args.slice(0, 5)).toEqual([img, 21, 21, 16, 16])
+  })
 })
 
 describe('Canvas2DRenderSystem: TileLayer', () => {

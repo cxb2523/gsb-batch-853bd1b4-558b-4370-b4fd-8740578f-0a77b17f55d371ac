@@ -207,6 +207,26 @@ describe('SpriteLayer', () => {
     expect(b.uv).toEqual([0.5, 0.25, 0.5, 0.25])
   })
 
+  it('frame-table UVs map back to the same source rect the Canvas2D path draws', () => {
+    const { rs, world, uploads } = setup()
+    const W = 64
+    const H = 32
+    const frames = [
+      { x: 0, y: 0, w: 16, h: 32 },
+      { x: 32, y: 8, w: 32, h: 8 },
+    ]
+    const layer = new SpriteLayer({ image: img(W, H), frames })
+    layer.add(0, 0, 8, 8, 0)
+    layer.add(10, 0, 8, 8, 1)
+    rs.addSpriteLayer(layer)
+    rs.update(world, 1 / 60)
+    // Round-trip every packed UV rect through the texture size: it must be the frame's pixel rect.
+    for (const [k, f] of frames.entries()) {
+      const [u0, v0, uw, vh] = lastUVs(uploads, 2)[k].uv as number[]
+      expect([u0 * W, v0 * H, uw * W, vh * H]).toEqual([f.x, f.y, f.w, f.h])
+    }
+  })
+
   it('insets frame and grid UVs by the given texture pixels', () => {
     const { rs, world, uploads } = setup()
     const layer = new SpriteLayer({

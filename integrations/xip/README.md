@@ -326,8 +326,10 @@ Pivots (what sits at the sprite's x, y and what it rotates around), most specifi
 `pivot: { x, y }` in frame pixels (frame tables), an atlas-wide `pivot` for a grid, then the layer's
 `anchorX`/`anchorY`. Draw and pick use the same resolution.
 
-Alpha and opaque-bounds picking read the atlas pixels once (cached); call `layer.invalidateHitMasks()`
-after repainting a dynamic-canvas atlas.
+Alpha and opaque-bounds picking read the atlas pixels once (cached). Repainting a canvas used as an
+atlas `image` and calling `layer.markAtlasDirty(i)` drops that atlas's mask and rebuilds it from the
+new pixels automatically; `layer.invalidateHitMasks()` does the same for every atlas (e.g. a
+dynamic-canvas repaint without `markAtlasDirty`).
 
 ## Dynamic canvases at runtime (texture atlases that grow)
 
