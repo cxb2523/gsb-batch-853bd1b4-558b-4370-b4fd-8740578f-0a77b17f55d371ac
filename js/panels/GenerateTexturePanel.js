@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { SetMaterialCommand } from '../commands/SetMaterialCommand.js';
 import { SequentialMultiCommand } from '../commands/SequentialMultiCommand.js';
 import { SetUVsCommand } from '../commands/SetUVsCommand.js';
+import { MultiViewCaptureError } from '../core/Renderer.js';
 import { auth } from '/supabase/services/AuthService.js';
 import { getCreditsErrorMessage } from '/supabase/services/CreditsService.js';
 import { AutoUVUnwrap } from '../uv/AutoUVUnwrap.js';
@@ -204,16 +205,32 @@ export class GenerateTexturePanel {
       bakeTargets.push({ object, ...ensured });
     }
 
-    // Single capture pass
-    await this._nextStep('Capturing views');
-    const { blob: matcapBlob, views } = await this.renderer.captureMultiView(meshes, this.editor.sceneManager, this.cameraManager.camera, this.renderer.captureShadedRender, resolution);
-
-    const { blob: normalBlob } = await this.renderer.captureMultiView(meshes, this.editor.sceneManager, this.cameraManager.camera, this.renderer.captureNormalRender, resolution);
-    this.signals.shadingModeChanged.dispatch('solid');
+    // Single capture pass. The controller is wired to the Cancel button on
+    // the loading overlay so an in-flight capture can be interrupted; the
+    // renderer restores itself and disposes every temporary GPU target.
+    this._captureAbort = new AbortController();
+    const captureSignal = this._captureAbort.signal;
+    let matcapResult = null;
+    let normalResult = null;
 
     try {
+      await this._nextStep('Capturing views');
+      matcapResult = await this.renderer.captureMultiView(
+        meshes, this.editor.sceneManager, this.cameraManager.camera,
+        this.renderer.captureShadedRender, resolution, captureSignal
+      );
+
+      normalResult = await this.renderer.captureMultiView(
+        meshes, this.editor.sceneManager, this.cameraManager.camera,
+        this.renderer.captureNormalRender, resolution, captureSignal
+      );
+      this.signals.shadingModeChanged.dispatch('solid');
+
+      const matcapBlob = matcapResult.blob;
+      const views = matcapResult.views;
+
       await this._nextStep('Generating texture');
-      const results = await NanoBanana.generate([matcapBlob, normalBlob], {
+      const results = await NanoBanana.generate([matcapBlob, normalResult.blob], {
         prompt: [
           finalPrompt,
           'Preserve the exact original shape.',
@@ -235,13 +252,14 @@ export class GenerateTexturePanel {
         if (reused) bakeGeometry.dispose();
 
         const rawBlob  = await TextureBaker.toBlob(this.renderer.renderer, renderTarget);
+        renderTarget.dispose();
         const patchedBlob = await TexturePatchFill.fill(rawBlob, {
-          patchRadius: 3, 
-          iterations: 12, 
+          patchRadius: 3,
+          iterations: 12,
           spatialWeight: 0.01
         });
         const maskedBlob = await TextureIslandMask.apply(patchedBlob, bakeGeometry, { dilation: 1 });
-        
+
         const texture = await TextureBaker.blobToTexture(maskedBlob);
         texture.colorSpace = THREE.SRGBColorSpace;
 
@@ -258,8 +276,16 @@ export class GenerateTexturePanel {
       bakeTargets.forEach(({ bakeGeometry, reused }) => {
         if (!reused) bakeGeometry.dispose();
       });
+
+      // captureNormalRender leaves the scene in 'normal' shading mode; make
+      // sure a failure/abort between the two captures cannot strand it there.
+      this.signals.shadingModeChanged.dispatch('solid');
       this._hideLoading();
-      
+
+      if (err instanceof MultiViewCaptureError && err.aborted) {
+        return;
+      }
+
       if (err.reason === 'no_credits') {
         this.signals.showUpgradePanel.dispatch({ plan: err.plan });
         return;
@@ -270,7 +296,15 @@ export class GenerateTexturePanel {
         return;
       }
 
-      alert(getCreditsErrorMessage(err.reason) ?? err.message);
+      if (!(err instanceof MultiViewCaptureError)) {
+        alert(getCreditsErrorMessage(err.reason) ?? err.message);
+      }
+    } finally {
+      // Depth render targets stay alive only while TextureBaker needs them;
+      // release both capture results no matter how the flow ended.
+      matcapResult?.dispose();
+      normalResult?.dispose();
+      this._captureAbort = null;
     }
   }
 
@@ -325,9 +359,13 @@ export class GenerateTexturePanel {
           <span class="gen-step-label">${message}</span>
         </div>
         <div class="gen-step-track"><div class="gen-step-bar"></div></div>
+        <button id="gen-cancel-capture" class="gen-loading-cancel" type="button">Cancel</button>
       </div>
     `;
     document.body.appendChild(this._loadingEl);
+
+    this._loadingEl.querySelector('#gen-cancel-capture')
+      .addEventListener('click', () => this._captureAbort?.abort());
   }
 
   async _nextStep(message) {

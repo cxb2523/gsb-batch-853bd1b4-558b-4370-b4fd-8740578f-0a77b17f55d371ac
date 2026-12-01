@@ -1,0 +1,8 @@
+{
+  "name": "kokraf-editor",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --experimental-loader ./tests/loader.js ./tests/run.js"
+  }
+}
