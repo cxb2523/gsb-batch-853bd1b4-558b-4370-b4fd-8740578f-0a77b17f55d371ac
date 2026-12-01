@@ -703,6 +703,9 @@ function Gapless5FileList(parentPlayer, parentLog, inShuffle, inLoadLimit = -1, 
       this.setStartingTrack(-1);
     }
     this.sources = [];
+    // drop any references into the now-empty playlist
+    player.queuedTrack = null;
+    player.fadingTrack = null;
   };
 
   this.setPlaybackRate = (rate) => {
@@ -720,6 +723,9 @@ function Gapless5FileList(parentPlayer, parentLog, inShuffle, inLoadLimit = -1, 
     if (!preserveCurrent) {
       enableShuffle(this.trackNumber);
     }
+    // the play order changed (or will change on the next navigation),
+    // so the preload window must be recomputed for the new order
+    this.updateLoading();
   };
 
   this.isShuffled = () => {
@@ -759,47 +765,78 @@ function Gapless5FileList(parentPlayer, parentLog, inShuffle, inLoadLimit = -1, 
   // inclusive start, exclusive end
   const generateIntRange = (first, last) => Array.from({ length: (1 + last - first) }, (_v, k) => k + first);
 
-  // returns set of actual indices (not shuffled)
+  // returns set of playlist indices, i.e. indices in play order
+  // (same index space as trackNumber, not indices into this.sources)
   this.loadableTracks = () => {
+    const numTracks = this.numTracks();
+    if (numTracks === 0) {
+      return new Set();
+    }
     if (this.loadLimit === -1) {
-      return new Set(generateIntRange(0, this.sources.length));
+      return new Set(generateIntRange(0, numTracks - 1));
     }
-    // loadable tracks are a range where size=loadLimit, centered around current track
-    const startTrack = Math.round(Math.max(0, this.trackNumber - ((this.loadLimit - 1) / 2)));
-    const endTrack = Math.round(Math.min(this.sources.length, this.trackNumber + (this.loadLimit / 2)));
+    // Window is centered on the current track and sized to loadLimit
+    // (clamped at the playlist edges). With an even limit the extra slot
+    // goes after the current track, so the upcoming track is pre-loaded.
+    // trackNumber is a play-order index, so this works for shuffle too.
+    const windowSize = Math.min(this.loadLimit, numTracks);
+    let startTrack = this.trackNumber - Math.floor((windowSize - 1) / 2);
+    let endTrack = startTrack + windowSize - 1;
+    if (startTrack < 0) {
+      endTrack = endTrack + (-startTrack);
+      startTrack = 0;
+    }
+    if (endTrack > numTracks - 1) {
+      startTrack = Math.max(0, startTrack - (endTrack - (numTracks - 1)));
+      endTrack = numTracks - 1;
+    }
     const loadableIndices = new Set(generateIntRange(startTrack, endTrack));
-    if (player.queuedTrack !== null) {
-      loadableIndices.add(this.indexFromTrack(player.queuedTrack));
-    }
-    if (player.fadingTrack !== null) {
-      loadableIndices.add(this.indexFromTrack(player.fadingTrack));
-    }
+
+    // queued and fading tracks must stay loaded even when outside the window
+    const addLoadableTrack = (pointOrPath) => {
+      if (pointOrPath === null || pointOrPath === undefined) {
+        return;
+      }
+      const playOrderIndex = this.indexFromTrack(pointOrPath);
+      if (playOrderIndex >= 0) {
+        loadableIndices.add(playOrderIndex);
+      }
+    };
+    addLoadableTrack(player.queuedTrack);
+    addLoadableTrack(player.fadingTrack);
+
     log.debug(`Loadable indices: ${JSON.stringify([ ...loadableIndices ])}`);
     return loadableIndices;
   };
 
   this.updateLoading = () => {
+    const numTracks = this.numTracks();
+    if (numTracks === 0 || this.trackNumber < 0) {
+      // nothing to reconcile; removeAllTracks() already unloads every source
+      return;
+    }
     const loadableSet = this.loadableTracks();
 
-    // make sure to load current track before surrounding tracks
-    const curSourceIndex = this.getPlaylistIndex(this.trackNumber);
-    const curSource = this.sources[curSourceIndex];
-    if (loadableSet.has(curSourceIndex) && (curSource.getState() === Gapless5State.None)) {
-      log.debug(`Loading track ${curSourceIndex}: ${curSource.audioPath}`);
+    // load the current track before any surrounding track
+    const { source: curSource } = this.getSourceIndexed(this.trackNumber);
+    if (curSource && loadableSet.has(this.trackNumber) &&
+      curSource.getState() === Gapless5State.None) {
+      log.debug(`Loading current track ${this.trackNumber}: ${curSource.audioPath}`);
       curSource.load();
-    } else {
-      for (const [ index, source ] of this.sources.entries()) {
-        const playlistIndex = this.getPlaylistIndex(index);
-        const shouldLoad = loadableSet.has(playlistIndex);
-        const hasLoaded = source.getState() !== Gapless5State.None;
-        if (shouldLoad !== hasLoaded) {
-          if (shouldLoad) {
-            log.debug(`Loading track ${playlistIndex}: ${source.audioPath}`);
-            source.load();
-          } else {
-            source.unload();
-            log.debug(`Unloaded track ${playlistIndex}: ${source.audioPath}`);
-          }
+    }
+
+    // reconcile every remaining track with the window
+    for (const [ sourceIndex, source ] of this.sources.entries()) {
+      const playlistIndex = this.getPlaylistIndex(sourceIndex);
+      const shouldLoad = loadableSet.has(playlistIndex);
+      const hasLoaded = source.getState() !== Gapless5State.None;
+      if (shouldLoad !== hasLoaded) {
+        if (shouldLoad) {
+          log.debug(`Loading track ${playlistIndex}: ${source.audioPath}`);
+          source.load();
+        } else {
+          source.unload();
+          log.debug(`Unloaded track ${playlistIndex}: ${source.audioPath}`);
         }
       }
     }
@@ -825,6 +862,13 @@ function Gapless5FileList(parentPlayer, parentLog, inShuffle, inLoadLimit = -1, 
 
   // Remove a song from the FileList object.
   this.remove = (index) => {
+    // release all audio resources held by the removed track before it
+    // drops out of this.sources and becomes unreachable
+    const removedSource = this.sources[index];
+    if (removedSource && removedSource.getState() !== Gapless5State.None) {
+      removedSource.unload();
+    }
+
     this.sources.splice(index, 1);
     this.shuffledIndices.splice(this.shuffledIndices.indexOf(index), 1);
     for (let i = 0; i < this.shuffledIndices.length; i++) {
@@ -856,9 +900,8 @@ function Gapless5FileList(parentPlayer, parentLog, inShuffle, inLoadLimit = -1, 
       player.uiDirty = true;
     }
 
-    if (newLength > 0) {
-      this.updateLoading();
-    }
+    // recompute the preload window, including when the list is empty
+    this.updateLoading();
   };
 
   // process inputs from constructor
@@ -1275,6 +1318,8 @@ function Gapless5(options = {}, deprecated = {}) { // eslint-disable-line no-unu
       if (this.queuedTrack !== null) {
         this.gotoTrack(this.queuedTrack);
         this.queuedTrack = null;
+        // the queued track is now current, shrink the window back
+        this.playlist.updateLoading();
       } else if (this.loop || this.getIndex() < this.totalTracks() - 1) {
         if (this.singleMode || this.totalTracks() === 1) {
           if (this.loop) {
@@ -1386,6 +1431,14 @@ function Gapless5(options = {}, deprecated = {}) { // eslint-disable-line no-unu
     } else if (curSource.inPlayState(true)) {
       wasPlaying = true;
       curSource.stop();
+    }
+
+    // drop queue/fade references pointing at the removed track
+    if (this.queuedTrack === point || this.queuedTrack === deletedPath) {
+      this.queuedTrack = null;
+    }
+    if (this.fadingTrack === point) {
+      this.fadingTrack = null;
     }
 
     this.playlist.remove(point);
