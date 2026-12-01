@@ -78,14 +78,24 @@ class FileProcessor:
         self.track_serial = 0            # +1 every time a track starts at 0:00
         self.beats_detected = 0
         self.beat_index = 0
-        # background pre-analysis of the next track (no gap between songs)
+        # background pre-analysis of the next track (no gap between songs).
+        # Invariant: at most ONE track is ever cached, and it is always the
+        # successor of the currently active track inside one playlist
+        # "generation". A generation is bumped on every event that can make a
+        # running analysis stale (new playlist, manual track change).
         self._cache = {}
         self._cache_lock = threading.Lock()
         self._prefetch_path = None
         self._prefetch_thread = None
+        self._prefetch_generation = 0   # results of older generations may never land in the cache
+        # diagnostics (checked by the acceptance tests)
+        self.analysis_count = 0         # total calls into the (real) analyser
+        self.cache_hits = 0             # track switches served from the cache
+        self.cache_misses = 0           # track switches that had to run the analyser
 
     # ------------------------------------------------------------ analysis
     def _analyze(self, path):
+        self.analysis_count += 1
         audio_data, sr = librosa.load(path, sr=self.sr, mono=True)
         duration = librosa.get_duration(y=audio_data, sr=sr)
         _, beat_frames = librosa.beat.beat_track(y=audio_data, sr=sr)
@@ -121,29 +131,69 @@ class FileProcessor:
         self.track_serial += 1
 
     def _start_prefetch(self):
+        """Pre-analyse the immediate successor of the active track.
+
+        Only ever caches ONE track. All state changes happen under
+        ``_cache_lock`` and every worker carries its own generation token, so
+        a worker whose result has been invalidated (new playlist / manual
+        skip) can never write back into the cache or clear a newer marker.
+        The thread object and its marker are published together in one locked
+        section, so a nested _start_prefetch() can never observe an
+        "in-flight" marker with no thread behind it.
+        """
         nxt = self.index + 1
         if nxt >= len(self.playlist):
             return
         path = self.playlist[nxt]
-        with self._cache_lock:
-            if path in self._cache or self._prefetch_path == path:
-                return
-        self._prefetch_path = path
 
-        def task():
+        def task(generation):
+            stale = False
             try:
                 data = self._analyze(path)
                 with self._cache_lock:
-                    self._cache = {path: data}  # keep only one track in memory
+                    # Only the freshest generation analysing the freshest path
+                    # is allowed to populate the cache.
+                    if (generation != self._prefetch_generation
+                            or self._prefetch_path != path):
+                        stale = True
+                    else:
+                        self._cache = {path: data}  # keep only one track in memory
+                        # result is now stored in the cache: retire the live
+                        # marker so a later play_index() takes the cache-hit path
+                        self._prefetch_path = None
+                        self._prefetch_thread = None
             except Exception as e:
                 print(f"Prefetch fehlgeschlagen ({os.path.basename(path)}): {e}")
             finally:
-                self._prefetch_path = None
+                with self._cache_lock:
+                    # Never touch a marker owned by a newer generation/path.
+                    if (not stale and generation == self._prefetch_generation
+                            and self._prefetch_path == path):
+                        self._prefetch_path = None
+                        self._prefetch_thread = None
 
-        self._prefetch_thread = threading.Thread(target=task, daemon=True)
-        self._prefetch_thread.start()
+        with self._cache_lock:
+            if path in self._cache or self._prefetch_path == path:
+                return  # already cached, or an analysis for this path is live
+            generation = self._prefetch_generation
+            thread = threading.Thread(target=task, args=(generation,), daemon=True)
+            self._prefetch_path = path
+            self._prefetch_thread = thread   # publish marker + thread atomically
+        thread.start()
 
     # ------------------------------------------------------------ playlist
+    def _invalidate_prefetch(self):
+        """Drop the cached/pre-analysing track and retire the generation.
+
+        Any worker still running keeps its old generation token and therefore
+        cannot write its (now stale) result back into the cache.
+        """
+        with self._cache_lock:
+            self._cache = {}
+            self._prefetch_path = None
+            self._prefetch_thread = None
+            self._prefetch_generation += 1
+
     def set_playlist(self, paths, autoplay=True):
         """Replaces the playlist and starts the first track."""
         if self.loading:
@@ -151,9 +201,8 @@ class FileProcessor:
         pygame.mixer.music.stop()
         self.playback_state = 'stopped'
         self.playlist = list(paths)
-        with self._cache_lock:
-            self._cache = {}
-        return self.play_index(0, autoplay)
+        self._invalidate_prefetch()
+        return self.play_index(0, autoplay, _already_invalidated=True)
 
     def add_to_playlist(self, paths):
         old_len = len(self.playlist)
@@ -167,7 +216,7 @@ class FileProcessor:
         elif not self.loading and self.index == old_len - 1:
             self._start_prefetch()
 
-    def play_index(self, i, autoplay=True):
+    def play_index(self, i, autoplay=True, _already_invalidated=False):
         if self.loading or not (0 <= i < len(self.playlist)):
             return False
         path = self.playlist[i]
@@ -178,14 +227,41 @@ class FileProcessor:
         self.load_failed = False
         self.loading = True
 
+        # Decide what happens to the prefetch pipeline:
+        #  * switching to a track whose analysis is live or cached -> reuse it
+        #    (join the worker / take the cache hit), generation stays valid;
+        #  * switching anywhere else -> retire the generation so the stale
+        #    worker can never write back.
+        join_thread = None
+        with self._cache_lock:
+            live = self._prefetch_thread
+            live_path = self._prefetch_path
+            target_cached = path in self._cache
+            if target_cached:
+                pass  # cache-hit path inside task(); nothing to invalidate
+            elif live is not None and live_path == path and live.is_alive():
+                join_thread = live  # in-flight analysis of exactly this track
+            elif not _already_invalidated:
+                self._cache = {}
+                self._prefetch_path = None
+                self._prefetch_thread = None
+                self._prefetch_generation += 1
+
         def task():
             try:
-                t = self._prefetch_thread
-                if t is not None and self._prefetch_path == path and t.is_alive():
-                    t.join()                       # same track is being analysed already
+                if join_thread is not None:
+                    join_thread.join()          # reuse the in-flight analysis
+                    with self._cache_lock:
+                        # the joined worker left its marker behind; retire it
+                        if self._prefetch_path == path:
+                            self._prefetch_path = None
+                            self._prefetch_thread = None
                 with self._cache_lock:
                     data = self._cache.pop(path, None)
-                if data is None:
+                if data is not None:
+                    self.cache_hits += 1        # prefetch paid off, no re-analysis
+                else:
+                    self.cache_misses += 1
                     print(f"Lade und analysiere '{os.path.basename(path)}' ...")
                     data = self._analyze(path)
                 self._activate(data, autoplay)
@@ -242,6 +318,20 @@ class FileProcessor:
 
     def playlist_info(self):
         return self.index + 1, len(self.playlist)
+
+    def prefetch_state(self):
+        """Snapshot of the pre-analysis pipeline (used by the tests)."""
+        with self._cache_lock:
+            return {
+                "generation": self._prefetch_generation,
+                "prefetch_path": self._prefetch_path,
+                "cached_paths": list(self._cache.keys()),
+                "thread_alive": bool(self._prefetch_thread is not None
+                                     and self._prefetch_thread.is_alive()),
+                "analysis_count": self.analysis_count,
+                "cache_hits": self.cache_hits,
+                "cache_misses": self.cache_misses,
+            }
 
     # ------------------------------------------------------------ playback
     def toggle_play_pause(self):

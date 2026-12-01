@@ -522,6 +522,27 @@ class HotVisualizer:
             self.screen.blit(text2, (10, self.screen_height - 25))
 
     # ------------------------------------------------------------------ export
+    def _handle_track_chapters(self):
+        """Single source of truth for "a track (re)started at 0:00".
+
+        Chapter *look* changes follow the playlist index; chapter *recording*
+        follows the track serial, which increments on every fresh start from
+        0:00 (auto-advance, manual restart and the restart that begins an
+        export). The serial is handed to the exporter as an idempotency token
+        so duplicate observations cannot create duplicate chapters.
+        """
+        fp, ex = self.file_processor, self.export_manager
+        if fp.index != self._seen_index:
+            if self._seen_index != -1 and self.auto_chapter and fp.index >= 0:
+                self.mode = (self.mode + 1) % len(self.mode_names)
+                self.color_palette_index = (self.color_palette_index + 1) % len(self.palettes)
+            self._seen_index = fp.index
+        if fp.track_serial != self._seen_serial:
+            self._seen_serial = fp.track_serial
+            if ex.is_recording and fp.is_analyzed:
+                label = f"{fp.artist} - {fp.title}" if fp.artist else fp.title
+                ex.begin_track(fp.file_path, fp.duration, label, token=fp.track_serial)
+
     def start_export(self):
         fp = self.file_processor
         ex = self.export_manager
@@ -660,16 +681,7 @@ class HotVisualizer:
                 active_processor = fp
 
                 # chapter handling: a track (re)started at 0:00
-                if fp.index != self._seen_index:
-                    if self._seen_index != -1 and self.auto_chapter and fp.index >= 0:
-                        self.mode = (self.mode + 1) % len(self.mode_names)
-                        self.color_palette_index = (self.color_palette_index + 1) % len(self.palettes)
-                    self._seen_index = fp.index
-                if fp.track_serial != self._seen_serial:
-                    self._seen_serial = fp.track_serial
-                    if ex.is_recording and fp.is_analyzed:
-                        label = f"{fp.artist} - {fp.title}" if fp.artist else fp.title
-                        ex.begin_track(fp.file_path, fp.duration, label)
+                self._handle_track_chapters()
                 if ex.is_recording and fp.ended_all:
                     self.stop_export(natural_end=True)
 

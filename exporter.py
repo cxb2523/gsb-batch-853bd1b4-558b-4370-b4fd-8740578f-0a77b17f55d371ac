@@ -65,6 +65,7 @@ class ExportManager:
         self._tracks = []         # audio file paths in play order
         self._chapters = []       # {'start': sec, 'title': str}
         self._cur = None          # {'duration': sec}
+        self._cur_token = None    # identity of the track behind _cur (track_serial)
         self._offset = 0.0
 
     # ------------------------------------------------------------------ start
@@ -109,7 +110,7 @@ class ExportManager:
         self.frames = 0
         self._failed = False
         self._tracks, self._chapters = [], []
-        self._cur, self._offset = None, 0.0
+        self._cur, self._cur_token, self._offset = None, None, 0.0
         self._last_frame = None
         self._queue = queue.Queue(maxsize=180)
         self._writer = threading.Thread(target=self._writer_task, daemon=True)
@@ -125,14 +126,23 @@ class ExportManager:
         return {}
 
     # ----------------------------------------------------------------- tracks
-    def begin_track(self, path, duration, title):
-        """Call whenever a track starts playing from 0:00 while recording."""
+    def begin_track(self, path, duration, title, token=None):
+        """Call whenever a track starts playing from 0:00 while recording.
+
+        ``token`` identifies the concrete (re)start (the FileProcessor's
+        ``track_serial``). A repeated call carrying the same token is ignored,
+        so a restart observed more than once can neither create a duplicate
+        chapter nor shift the accumulated timeline offset.
+        """
         with self._lock:
             if not self.is_recording:
+                return
+            if token is not None and token == self._cur_token:
                 return
             if self._cur is not None:
                 self._offset += self._cur["duration"]
             self._cur = {"duration": max(float(duration), 0.1)}
+            self._cur_token = token
             self._tracks.append(path)
             self._chapters.append({"start": self._offset, "title": title or os.path.basename(path)})
 
