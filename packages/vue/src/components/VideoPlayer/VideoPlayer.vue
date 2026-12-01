@@ -1,20 +1,20 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import type { Chapter, ThumbnailCue, Track, VideoSource } from '@vue-player/core'
+import type { Chapter, Quality, ThumbnailCue, Track, VideoSource } from '@vue-player/core'
 import { isPiPSupported, parseThumbnailVtt } from '@vue-player/core'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { usePlayer } from '../../composables/usePlayer'
-import IcoPlay from '../icons/IcoPlay.vue'
-import IcoPause from '../icons/IcoPause.vue'
-import VpPlayButton from '../controls/VpPlayButton.vue'
-import VpTimeline from '../controls/VpTimeline.vue'
-import VpTimeDisplay from '../controls/VpTimeDisplay.vue'
-import VpVolumeControl from '../controls/VpVolumeControl.vue'
-import VpSubtitlesButton from '../controls/VpSubtitlesButton.vue'
-import VpPiPButton from '../controls/VpPiPButton.vue'
 import VpFullscreenButton from '../controls/VpFullscreenButton.vue'
+import VpPiPButton from '../controls/VpPiPButton.vue'
+import VpPlayButton from '../controls/VpPlayButton.vue'
 import VpSettingsButton from '../controls/VpSettingsButton.vue'
-import VpLoadingOverlay from '../overlays/VpLoadingOverlay.vue'
+import VpSubtitlesButton from '../controls/VpSubtitlesButton.vue'
+import VpTimeDisplay from '../controls/VpTimeDisplay.vue'
+import VpTimeline from '../controls/VpTimeline.vue'
+import VpVolumeControl from '../controls/VpVolumeControl.vue'
+import IcoPause from '../icons/IcoPause.vue'
+import IcoPlay from '../icons/IcoPlay.vue'
 import VpErrorOverlay from '../overlays/VpErrorOverlay.vue'
+import VpLoadingOverlay from '../overlays/VpLoadingOverlay.vue'
 
 interface Props {
   src?: string
@@ -53,6 +53,8 @@ const emit = defineEmits<{
   timeUpdate: [time: number]
   buffering: [value: boolean]
   speedChange: [rate: number]
+  qualityChange: [quality: number | 'auto']
+  qualitiesChange: [qualities: Quality[]]
   trackChange: [track: import('@vue-player/core').Track | null]
   fullscreenChange: [value: boolean]
   error: [error: import('@vue-player/core').PlayerError]
@@ -60,7 +62,7 @@ const emit = defineEmits<{
 
 const playerEl = ref<HTMLElement | null>(null)
 const videoRef = ref<HTMLVideoElement | null>(null)
-const { state, controls, loadSource } = usePlayer(videoRef)
+const { state, controls, loadSource } = usePlayer(videoRef, () => props.tracks)
 
 const pipSupported = ref(false)
 
@@ -99,24 +101,24 @@ onMounted(() => {
   if (props.autoplay && props.muted) scheduleHide()
 })
 
-// Apply the active (or default) track once canplay fires — at that point all browser
-// async track-mode resets from video.load() are guaranteed to have completed.
-watch(
-  () => state.isLoading,
-  (loading) => {
-    if (loading) return
-    const track = state.currentTrack ?? props.tracks?.find((t) => t.default) ?? null
-    if (track) controls.setTrack(track)
-  },
-)
-
 onBeforeUnmount(() => videoRef.value?.removeEventListener('timeupdate', syncSubtitles))
 
+// Switching sources resets the TextTracks (video.load()), so any cues shown
+// for the previous stream must be dropped immediately — before canplay and
+// the first timeupdate of the new stream arrive.
 watch(
   () => props.src,
   (src) => {
+    currentCues.value = []
     if (src) loadSource(src)
   },
+)
+
+// Re-render cues whenever the active track changes (including a fallback to
+// the default track or Off after a source switch).
+watch(
+  () => state.currentTrack,
+  () => syncSubtitles(),
 )
 
 watch(
@@ -140,6 +142,15 @@ watch(
 watch(
   () => state.playbackRate,
   (v) => emit('speedChange', v),
+)
+watch(
+  () => state.currentQuality,
+  (v) => emit('qualityChange', v),
+)
+watch(
+  () => state.availableQualities,
+  (v) => emit('qualitiesChange', [...v]),
+  { deep: true },
 )
 watch(
   () => state.currentTrack,

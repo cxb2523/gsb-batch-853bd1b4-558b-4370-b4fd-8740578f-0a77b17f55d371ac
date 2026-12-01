@@ -54,6 +54,8 @@ import { VideoPlayer } from '@vue-player/vue'
 | `time-update` | `time: number` | Current time changed (fires frequently) |
 | `buffering` | `value: boolean` | Buffering started / stopped |
 | `speed-change` | `rate: number` | Playback speed changed |
+| `quality-change` | `quality: number \| 'auto'` | Current quality changed (including restoration / Auto fallback after a source switch) |
+| `qualities-change` | `qualities: Quality[]` | Available quality levels changed (emptied at the start of every source switch; hidden for non-HLS sources) |
 | `track-change` | `track: Track \| null` | Active subtitle track changed |
 | `fullscreen-change` | `value: boolean` | Entered / exited fullscreen |
 | `error` | `error: PlayerError` | Playback error occurred |
