@@ -143,3 +143,193 @@ test("loadNoCache rejection propagates", async () => {
   const loader = new FailingLoader(mockGL());
   await expect(loader.load(42)).rejects.toThrow(/boom/);
 });
+
+/* ----------------------------------------------------------------------- *
+ * Lifecycle: cancellation, disposal, context loss / restoration.
+ * ----------------------------------------------------------------------- */
+
+type DeferredResult = {
+  resolve: (v: { texture: WebGLTexture; width: number; height: number }) => void;
+  reject: (e: unknown) => void;
+};
+
+/** Loader whose loads stay pending until the test settles them manually. */
+class ManualLoader extends WebGLTextureLoaderAsyncHashCache<number> {
+  attempts = new Map<number, DeferredResult>();
+  disposeCalls = new Map<number, number>();
+  startCalls = 0;
+
+  override canLoad(input: unknown) {
+    return typeof input === "number";
+  }
+  override inputHash(input: number) {
+    return input;
+  }
+  override loadNoCache(input: number) {
+    this.startCalls++;
+    const id = this.startCalls;
+    let settle!: DeferredResult;
+    const promise = new Promise<{
+      texture: WebGLTexture;
+      width: number;
+      height: number;
+    }>((resolve, reject) => {
+      settle = { resolve, reject };
+    });
+    this.attempts.set(id, settle);
+    return {
+      promise,
+      dispose: () => {
+        this.disposeCalls.set(id, (this.disposeCalls.get(id) ?? 0) + 1);
+      },
+    };
+  }
+}
+
+const tex = (id: string) => ({ __id: id }) as unknown as WebGLTexture;
+
+test("dispose() rejects later loads instead of hanging", async () => {
+  const loader = new ManualLoader(mockGL());
+  loader.dispose();
+  await expect(loader.load(1)).rejects.toThrow(/disposed/);
+});
+
+test("cancelLoad invalidates a pending load so its late result is not cached", async () => {
+  const deleted: WebGLTexture[] = [];
+  const loader = new ManualLoader(mockGL(deleted));
+  const promise = loader.load(7);
+  loader.cancelLoad(7);
+  // Underlying work was told to stop.
+  expect([...loader.disposeCalls.values()]).toEqual([1]);
+
+  const late = tex("late");
+  loader.attempts.get(1)!.resolve({ texture: late, width: 10, height: 10 });
+  await Promise.resolve();
+  await Promise.resolve();
+
+  // Late result neither cached nor kept alive.
+  expect(loader.get(7)).toBeUndefined();
+  expect(deleted).toContain(late);
+
+  // A fresh load after cancel starts a new attempt (new promise, new work).
+  const fresh = loader.load(7);
+  expect(fresh).not.toBe(promise);
+  expect(loader.startCalls).toBe(2);
+  const freshTex = tex("fresh");
+  loader.attempts.get(2)!.resolve({ texture: freshTex, width: 4, height: 4 });
+  await expect(fresh).resolves.toMatchObject({ texture: freshTex, width: 4, height: 4 });
+  expect(loader.get(7)).toMatchObject({ texture: freshTex });
+});
+
+test("dispose() makes a pending load hang and drops + frees its late texture", async () => {
+  const deleted: WebGLTexture[] = [];
+  const loader = new ManualLoader(mockGL(deleted));
+  const promise = loader.load(3);
+  loader.dispose();
+  const late = tex("late");
+  loader.attempts.get(1)!.resolve({ texture: late, width: 1, height: 1 });
+
+  const outcome = await Promise.race([
+    promise.then(
+      () => "resolved",
+      () => "rejected",
+    ),
+    Promise.resolve().then(() => "still-pending"),
+  ]);
+  expect(outcome).toBe("still-pending");
+  expect(deleted).toContain(late);
+  expect(loader.get(3)).toBeUndefined();
+});
+
+test("context lost releases textures and blocks new work until restored", async () => {
+  const deleted: WebGLTexture[] = [];
+  const loader = new ManualLoader(mockGL(deleted));
+  const first = loader.load(1);
+  const firstTex = tex("first");
+  loader.attempts.get(1)!.resolve({ texture: firstTex, width: 8, height: 8 });
+  await first;
+  expect(loader.get(1)!.texture).toBe(firstTex);
+
+  loader.handleContextLost();
+  expect(deleted).toContain(firstTex);
+  expect(loader.get(1)).toBeUndefined();
+
+  // A load issued while lost must not start GPU work yet.
+  const duringLost = loader.load(1);
+  expect(loader.startCalls).toBe(1);
+  expect(loader.load(1)).toBe(duringLost);
+
+  // Restoring rebuilds the texture and settles the deferred load.
+  const restored = loader.handleContextRestored();
+  expect(loader.startCalls).toBe(2);
+  const rebuiltTex = tex("rebuilt");
+  loader.attempts.get(2)!.resolve({ texture: rebuiltTex, width: 9, height: 9 });
+  await restored;
+  await expect(duringLost).resolves.toMatchObject({ texture: rebuiltTex, width: 9, height: 9 });
+  expect(loader.get(1)).toBe(await duringLost);
+});
+
+test("cancelLoad after a successful load keeps the cached texture usable", async () => {
+  const deleted: WebGLTexture[] = [];
+  const loader = new ManualLoader(mockGL(deleted));
+  const promise = loader.load(9);
+  const cached = tex("cached");
+  loader.attempts.get(1)!.resolve({ texture: cached, width: 5, height: 5 });
+  const result = await promise;
+  expect(loader.get(9)).toBe(result);
+
+  // Nothing is pending, so cancelling is a no-op on the resolved result.
+  loader.cancelLoad(9);
+  expect(deleted).toEqual([]);
+  expect(loader.get(9)).toBe(result);
+
+  // A later load returns the cached result (no second texture) and `===`s get().
+  const again = await loader.load(9);
+  expect(again).toBe(result);
+  expect(loader.get(9)).toBe(result);
+  expect(loader.startCalls).toBe(1);
+});
+
+test("context listeners are auto-wired to the canvas and removed on dispose", () => {
+  const canvas = new EventTarget();
+  const gl = Object.assign(mockGL(), { canvas }) as unknown as WebGLRenderingContext;
+  const loader = new ManualLoader(gl);
+
+  const lost = new Event("webglcontextlost", { cancelable: true });
+  canvas.dispatchEvent(lost);
+  expect(lost.defaultPrevented).toBe(true);
+  // Lost state is observable: a fresh load does not start GPU work.
+  loader.load(1);
+  expect(loader.startCalls).toBe(0);
+
+  canvas.dispatchEvent(new Event("webglcontextrestored"));
+  expect(loader.startCalls).toBe(1);
+
+  loader.dispose();
+  // After dispose the listeners are detached; dispatching no longer starts work.
+  canvas.dispatchEvent(new Event("webglcontextrestored"));
+  expect(loader.startCalls).toBe(1);
+});
+
+test("pending load queued before context loss is retried after restoration", async () => {
+  const deleted: WebGLTexture[] = [];
+  const loader = new ManualLoader(mockGL(deleted));
+  const promise = loader.load(5);
+  loader.handleContextLost();
+  // The in-flight attempt was cancelled so its eventual result is dropped.
+  expect([...loader.disposeCalls.values()]).toEqual([1]);
+  const stale = tex("stale");
+  loader.attempts.get(1)!.resolve({ texture: stale, width: 2, height: 2 });
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(deleted).toContain(stale);
+
+  const restored = loader.handleContextRestored();
+  expect(loader.startCalls).toBe(2);
+  const good = tex("good");
+  loader.attempts.get(2)!.resolve({ texture: good, width: 3, height: 3 });
+  await restored;
+  // The original caller still gets a usable texture (fresh promise identity).
+  await expect(promise).resolves.toMatchObject({ texture: good });
+  expect(loader.get(5)!.texture).toBe(good);
+});

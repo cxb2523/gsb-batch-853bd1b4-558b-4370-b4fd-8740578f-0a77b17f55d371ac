@@ -52,6 +52,8 @@ class WebGLTextureLoader<T> {
   load(input: T): Promise<TextureAndSize>
   get(input: T): ?TextureAndSize
   update(input: T)
+  handleContextLost(event?: Event)
+  handleContextRestored(event?: Event): Promise<void>
 }
 ```
 
@@ -61,6 +63,22 @@ If `loader.canLoad(input)` is true, the loader can be used:
 `loader.get(input)` returns a **{texture, width, height}** object if the input is loaded. Otherwise it returns null, and you need to call `loader.load(input)` to load the resource, which return a promise of that same object. Note that you can just stick with the `load` API.
 
 > When the load(input) promise is fulfilled, it is guarantee that `loader.get(input)` returns a result that is `===` to the Promise result. It is also guarantee that 2 call to the same `loader.load(input)` is idempotent and returns the same Promise (by `===`).
+
+### Cancellation and WebGL context loss
+
+The texture lifecycle is shared between cancellation, disposal, and context
+loss:
+
+- `loader.cancelLoad(input)` (async loaders) stops any pending work (e.g. the
+  video `videoWidth` poll loop) and guarantees a late result never enters the
+  cache.
+- Calling `load()` on a disposed loader rejects instead of hanging.
+- `loader.handleContextLost()` / `loader.handleContextRestored()` let you react
+  to `webglcontextlost` / `webglcontextrestored`. Async loaders wire these to
+  `gl.canvas` automatically. On loss, the loader releases the lost textures and
+  marks them unloaded; on restoration it recreates the texture for every input
+  it had already loaded. `load()` calls made while the context is lost are
+  queued and resolve once restoration completes.
 
 ### Why is there both `get` and `load` API?
 

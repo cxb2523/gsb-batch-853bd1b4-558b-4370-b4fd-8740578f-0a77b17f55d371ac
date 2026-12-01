@@ -199,3 +199,212 @@ test("dispose deletes every cached texture", async () => {
   loader.dispose();
   expect(deleted).toEqual([a.texture, b.texture]);
 });
+
+/* ----------------------------------------------------------------------- *
+ * Lifecycle: cancellation, disposal, context loss / restoration.
+ * ----------------------------------------------------------------------- */
+
+const flush = async () => {
+  await Promise.resolve();
+  await Promise.resolve();
+};
+
+test("cancelLoad stops the polling timer and never creates a texture", async () => {
+  jest.useFakeTimers();
+  try {
+    const created: WebGLTexture[] = [];
+    const gl = mockGL({
+      createTexture: () => {
+        const t = { __id: `T${created.length}` } as unknown as WebGLTexture;
+        created.push(t);
+        return t;
+      },
+    });
+    const loader = new VideoTextureLoader(gl);
+    const v = makeVideo(0, 0);
+    const promise = loader.load(v);
+    expect(jest.getTimerCount()).toBe(1);
+
+    loader.cancelLoad(v);
+    // The polling timer must be gone right away.
+    expect(jest.getTimerCount()).toBe(0);
+
+    // Even if the video later becomes ready, no further work happens.
+    v.videoWidth = 640;
+    v.videoHeight = 360;
+    jest.advanceTimersByTime(1000);
+    expect(jest.getTimerCount()).toBe(0);
+    expect(created).toHaveLength(0);
+    expect(loader.get(v)).toBeUndefined();
+
+    // The cancelled load's promise never resolves (no late texture leaks in).
+    let settled = false;
+    void promise.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+    await flush();
+    expect(settled).toBe(false);
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+test("cancelLoad then load creates a fresh timer and resolves normally", async () => {
+  jest.useFakeTimers();
+  try {
+    const loader = new VideoTextureLoader(mockGL());
+    const v = makeVideo(0, 0);
+    const first = loader.load(v);
+    loader.cancelLoad(v);
+    const second = loader.load(v);
+    expect(second).not.toBe(first);
+    expect(jest.getTimerCount()).toBe(1); // only the second attempt polls
+
+    v.videoWidth = 32;
+    v.videoHeight = 16;
+    jest.advanceTimersByTime(100);
+    await expect(second).resolves.toMatchObject({ width: 32, height: 16 });
+    expect(jest.getTimerCount()).toBe(0);
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+test("dispose stops polling, and a late-ready video is not cached", async () => {
+  jest.useFakeTimers();
+  try {
+    const created: WebGLTexture[] = [];
+    const deleted: WebGLTexture[] = [];
+    const gl = mockGL({
+      createTexture: () => {
+        const t = { __id: `T${created.length}` } as unknown as WebGLTexture;
+        created.push(t);
+        return t;
+      },
+      deleteTexture: ((t: WebGLTexture) => {
+        deleted.push(t);
+      }) as WebGLRenderingContext["deleteTexture"],
+    });
+    const loader = new VideoTextureLoader(gl);
+    const v = makeVideo(0, 0);
+    const promise = loader.load(v);
+    expect(jest.getTimerCount()).toBe(1);
+
+    loader.dispose();
+    expect(jest.getTimerCount()).toBe(0);
+
+    // Make the video "arrive" after disposal; nothing should be created.
+    v.videoWidth = 128;
+    v.videoHeight = 72;
+    jest.advanceTimersByTime(2000);
+    expect(created).toHaveLength(0);
+    expect(loader.get(v)).toBeUndefined();
+
+    // Disposed loader rejects new loads rather than hanging.
+    await expect(loader.load(v)).rejects.toThrow(/disposed/);
+
+    // Original caller is left pending (never gets a result).
+    let settled = false;
+    void promise.then(
+      () => (settled = true),
+      () => (settled = true),
+    );
+    await flush();
+    expect(settled).toBe(false);
+    expect(deleted).toHaveLength(0);
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
+test("context loss releases the loaded texture; restore recreates it with fresh size", async () => {
+  const created: WebGLTexture[] = [];
+  const deleted: WebGLTexture[] = [];
+  const gl = mockGL({
+    createTexture: () => {
+      const t = { __id: `T${created.length}` } as unknown as WebGLTexture;
+      created.push(t);
+      return t;
+    },
+    deleteTexture: ((t: WebGLTexture) => {
+      deleted.push(t);
+    }) as WebGLRenderingContext["deleteTexture"],
+  });
+  const loader = new VideoTextureLoader(gl);
+  const v = makeVideo(320, 240);
+  const original = await loader.load(v);
+  expect(loader.get(v)).toBe(original);
+
+  loader.handleContextLost();
+  // Old texture was freed and the cache is empty until restoration.
+  expect(deleted).toEqual([original.texture]);
+  expect(loader.get(v)).toBeUndefined();
+
+  // The video reports a new size after the context comes back.
+  v.videoWidth = 640;
+  v.videoHeight = 360;
+  await loader.handleContextRestored();
+
+  const rebuilt = loader.get(v);
+  expect(rebuilt).toBeDefined();
+  expect(rebuilt).not.toBe(original);
+  expect(rebuilt!.texture).not.toBe(original.texture);
+  expect(rebuilt!.width).toBe(640);
+  expect(rebuilt!.height).toBe(360);
+  // Exactly one fresh texture was created for the rebuild.
+  expect(created).toHaveLength(2);
+});
+
+test("load during context loss resolves after restoration; concurrent load shares one promise", async () => {
+  jest.useFakeTimers();
+  try {
+    const created: WebGLTexture[] = [];
+    const gl = mockGL({
+      createTexture: () => {
+        const t = { __id: `T${created.length}` } as unknown as WebGLTexture;
+        created.push(t);
+        return t;
+      },
+    });
+    const loader = new VideoTextureLoader(gl);
+
+    // Load a video, then lose the context.
+    const a = makeVideo(4, 4);
+    await loader.load(a);
+    loader.handleContextLost();
+
+    // A load issued while the context is lost must not poll or allocate yet.
+    const v = makeVideo(0, 0);
+    const p1 = loader.load(v);
+    const p2 = loader.load(v);
+    expect(p1).toBe(p2); // idempotent: concurrent load returns same Promise
+    expect(jest.getTimerCount()).toBe(0);
+    expect(created).toHaveLength(1);
+
+    // Restore: rebuilds `a` and starts polling `v` (which is not ready yet).
+    const restoreDone = loader.handleContextRestored();
+    expect(jest.getTimerCount()).toBe(1); // polling for v only
+
+    // Video becomes ready; polling resolves the deferred load.
+    v.videoWidth = 16;
+    v.videoHeight = 8;
+    jest.advanceTimersByTime(100);
+    const result = await p1;
+    await restoreDone;
+
+    expect(result.width).toBe(16);
+    expect(result.height).toBe(8);
+    // get() returns the exact object load() resolved with.
+    expect(loader.get(v)).toBe(result);
+    // `a` was also rebuilt after restoration.
+    expect(loader.get(a)).toBeDefined();
+    expect(loader.get(a)!.texture).not.toBe(undefined);
+  } finally {
+    jest.useRealTimers();
+  }
+});

@@ -212,6 +212,22 @@ for (const s of sources) {
   });
 }
 
+// A lost WebGL context invalidates every texture; tell the loaders so they
+// release their stale handles and rebuild once the context is restored.
+// (Restoration is asynchronous: `handleContextRestored` rebuilds already
+// loaded videos and re-uploads the static sources through `get()`/`update()`
+// on the next frame.)
+canvasEl.addEventListener("webglcontextlost", (event) => {
+  event.preventDefault();
+  for (const s of sources) s.loader?.handleContextLost(event);
+});
+canvasEl.addEventListener("webglcontextrestored", () => {
+  for (const s of sources) void s.loader?.handleContextRestored();
+  // Static sources cache their texture in `get()`; drop the per-source flag
+  // so the next frame re-applies the sampling params to the rebuilt textures.
+  for (const s of sources) s.paramsSet = false;
+});
+
 let disposed = false;
 
 function bindAndUpdate(s: Source): boolean {

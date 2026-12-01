@@ -62,4 +62,31 @@ export default class WebGLTextureLoader<T> {
    * for which `get(input)` would return a result.
    */
   update(_input: T): void {}
+
+  /**
+   * Notify the loader that its WebGL context was lost. Loaders that own
+   * GPU resources should release them and stop any pending work; textures
+   * recreated after `handleContextRestored` must never be reused from the
+   * lost context.
+   *
+   * `WebGLTextureLoaderAsyncHashCache` wires this to the canvas'
+   * `webglcontextlost` event automatically, but it can also be called
+   * directly when the caller manages the events itself (a DOM `Event` is
+   * accepted and ignored).
+   */
+  handleContextLost(_event?: Event): void {}
+
+  /**
+   * Notify the loader that the WebGL context has been restored. Loaders
+   * should rebuild textures for inputs they had already loaded, and settle
+   * any `load()` calls that were deferred while the context was missing.
+   * Rebuilds are kicked off synchronously; the returned promise resolves
+   * once they have been initiated, not once slow sources become ready.
+   *
+   * Accepts an optional DOM `Event` so it can be used directly as a
+   * `webglcontextrestored` listener.
+   */
+  handleContextRestored(_event?: Event): Promise<void> {
+    return Promise.resolve();
+  }
 }
