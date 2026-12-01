@@ -687,6 +687,7 @@ var CompositeCurve = makeClass(Curve2D, {
             _length = null,
             _bbox = null,
             _hull = null,
+            _disposed = false,
             onCurveChange,
             onArrayChange,
             curve_add,
@@ -728,6 +729,7 @@ var CompositeCurve = makeClass(Curve2D, {
             get: function() {
                 if (null == _points)
                 {
+                    if (null == _curves) return [];
                     _points = _curves.reduce(function(points, curve) {
                         points.push.apply(points, curve.points);
                         return points;
@@ -777,6 +779,9 @@ var CompositeCurve = makeClass(Curve2D, {
                     {
                         _curves = null;
                         __curves = null;
+                        // invalidate every derived cache so stale data
+                        // from the previous curves is not served
+                        self.isChanged(true);
                     }
                 }
             },
@@ -787,8 +792,9 @@ var CompositeCurve = makeClass(Curve2D, {
             get: function() {
                 if (null == __curves)
                 {
+                    if (null == _curves) return [];
                     var matrix = self.matrix;
-                    __curves = self.curves.map(function(curve) {return curve.transform(matrix, true);});
+                    __curves = _curves.map(function(curve) {return curve.transform(matrix, true);});
                 }
                 return __curves;
             },
@@ -864,16 +870,36 @@ var CompositeCurve = makeClass(Curve2D, {
             }
             else if (false === isChanged)
             {
-                _curves.forEach(function(c) {c.isChanged(false);});
+                // clear change flags of child curves too, but tolerate
+                // an empty / nulled curves array
+                if (is_array(_curves))
+                {
+                    _curves.forEach(function(c) {c.isChanged(false);});
+                }
             }
             return Object2D.prototype.isChanged.apply(self, arguments);
+        };
+        // instance-level dispose so it can reach the closure-scoped
+        // curve_del handler (the exact listener registered on children)
+        self.dispose = function dispose() {
+            if (_disposed) return;
+            _disposed = true;
+            if (is_array(_curves))
+            {
+                // removes the array observer and detaches the onChange
+                // listener of every child via curve_del
+                unobserveArray(_curves, curve_del);
+                self.curves = null;
+                self.points = null;
+            }
+            Object2D.prototype.dispose.call(self);
         };
         self.curves = curves;
     },
     name: 'CompositeCurve',
     dispose: function() {
         var self = this;
-        if (self.curves)
+        if (is_array(self.curves))
         {
             unobserveArray(self.curves, function(c) {
                 if (c instanceof Curve2D) c.onChange(self.id, false);
@@ -885,15 +911,16 @@ var CompositeCurve = makeClass(Curve2D, {
         Object2D.prototype.dispose.call(self);
     },
     clone: function() {
-        return new CompositeCurve(this.curves.map(function(curve) {return curve.clone();}));
+        return new CompositeCurve((this.curves || []).map(function(curve) {return curve.clone();}));
     },
     transform: function(matrix, withSelfMatrix) {
-        var curves = true === withSelfMatrix ? this._curves : this.curves;
+        var curves = true === withSelfMatrix ? this._curves : (this.curves || []);
         return new CompositeCurve(curves.map(object_transform(matrix, withSelfMatrix)));
     },
     isConnected: function() {
-        var c = this.curves, c1, c2, p1, p2, n = c.length-1, i;
-        if (0 > n) return false;
+        var c = this.curves, c1, c2, p1, p2, n, i;
+        if (!is_array(c) || !c.length) return false;
+        n = c.length-1;
         if (!c[0].isConnected()) return false;
         for (i=0; i<n; ++i)
         {
@@ -908,17 +935,21 @@ var CompositeCurve = makeClass(Curve2D, {
         var self = this;
         isConnected = true === isConnected || false === isConnected ? isConnected : self.isConnected();
         if (!isConnected) return false;
-        var c = self.curves, n = c.length;
+        var c = self.curves, n = c ? c.length : 0;
         if (!n) return false;
         if ((1 === n) && c[0].isClosed()) return true;
         return c[0]._points[0].eq(c[n-1]._points[c[n-1]._points.length-1]);
     },
     f: function(t) {
         var c = this._curves, n = c.length - 1, i = stdMath.floor(t*n);
+        if (0 > n) return null;
+        if (0 === n) return c[0].f(t);
         return 1 === t ? c[n].f(t) : c[i].f(n*(t - i/n));
     },
     fto: function(t) {
         var self = this, c = self._curves, n = c.length - 1, i = stdMath.floor(t*n);
+        if (0 > n) return new CompositeCurve([]);
+        if (0 === n) return new CompositeCurve([c[0].curveUpTo(t)]);
         return new CompositeCurve(c.slice(0, i).concat([c[i].curveUpTo(1 === t ? 1 : (n*(t - i/n)))]));
     },
     derivative: function() {
@@ -983,7 +1014,10 @@ var CompositeCurve = makeClass(Curve2D, {
         if (arguments.length) t = clamp(t, 0, 1);
         else t = 1;
         if (is_almost_equal(t, 1)) t = 1;
-        var c = this._curves, n = c.length - 1, i = stdMath.floor(t*n), j, b = [];
+        var c = this._curves, n = c.length - 1, i, j, b = [];
+        if (0 > n) return b;
+        if (0 === n) return c[0].bezierPoints(t);
+        i = stdMath.floor(t*n);
         for (j=0; j<i; ++j) b.push.apply(b, c[j].bezierPoints(1));
         b.push.apply(b, c[i].bezierPoints(1 === t ? 1 : (n*(t - i/n))));
         return b;
@@ -1080,10 +1114,10 @@ var CompositeCurve = makeClass(Curve2D, {
         }
     },
     toTex: function() {
-        return '\\text{CompositeCurve: }\\begin{cases}&'+this.curves.map(Tex).join('\\\\&')+'\\end{cases}';
+        return '\\text{CompositeCurve: }\\begin{cases}&'+(this.curves || []).map(Tex).join('\\\\&')+'\\end{cases}';
     },
     toString: function() {
-        return 'CompositeCurve('+"\n"+this.curves.map(Str).join("\n")+"\n"+')';
+        return 'CompositeCurve('+"\n"+(this.curves || []).map(Str).join("\n")+"\n"+')';
     }
 });
 Geometrize.CompositeCurve = CompositeCurve;

@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html><head>
+
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+
+<title>Geometrize CompositeCurve Data-Chain Verification</title>
+<style type="text/css">
+body {
+    font-size: 15px;
+    font-family: Arial, san-serif;
+}
+h2 { margin: 18px 0 6px 0; }
+#container {
+    position: relative;
+    width: 640px;
+    height: 360px;
+    padding: 0;
+    margin: 0;
+    overflow: scroll;
+    border: 1px solid #999;
+    background: #fff;
+}
+.button {
+    position: relative;
+    display: inline-block;
+    padding: 8px 12px;
+    background: white;
+    color: black;
+    border: 1px solid #676767;
+    border-radius: 8px;
+    cursor: pointer;
+    margin: 1px;
+    margin-right: 10px;
+}
+.button:hover {
+    border-width: 2px;
+    margin: 0;
+    margin-right: 9px;
+}
+#log {
+    white-space: pre-wrap;
+    font-family: Consolas, monospace;
+    font-size: 13px;
+    background: #f4f4f4;
+    border: 1px solid #ccc;
+    padding: 8px;
+    width: 622px;
+    min-height: 120px;
+    max-height: 260px;
+    overflow: auto;
+}
+.ok { color: #0a7d23; }
+.bad { color: #b00020; }
+.info { color: #333; }
+.row { margin: 4px 0; }
+</style>
+</head><body>
+<h1>Geometrize v.<span id="ver"></span> CompositeCurve Data-Chain Verification</h1>
+<p>
+    Each button mutates the live <code>CompositeCurve</code>; the SVG scene re-renders every animation frame,
+    so a correct invalidation chain is visible immediately. All derived results (points, polyline, bounding box,
+    convex hull, length) are recomputed from the per-curve transformed aggregation on every read.
+</p>
+
+<h2>1. Transform matrix</h2>
+<div class="row">
+    <button id="matrixMove" class="button">apply / change matrix (redraw)</button>
+    <button id="matrixReset" class="button">reset matrix to identity</button>
+</div>
+
+<h2>2. Child curve internal change (point / radius / angle)</h2>
+<div class="row">
+    <button id="childPoint" class="button">move a child control point (redraw)</button>
+    <button id="childRadius" class="button">change child circle radius (redraw)</button>
+    <button id="childAngle" class="button">change child arc angle (redraw)</button>
+</div>
+
+<h2>3. curves array add / remove</h2>
+<div class="row">
+    <button id="addCurve" class="button">add a curve (redraw)</button>
+    <button id="removeCurve" class="button">remove last curve (no refresh from it afterwards)</button>
+    <button id="nullCurves" class="button">set curves = null (safe empty reads)</button>
+    <button id="restoreCurves" class="button">restore curves array</button>
+    <button id="disposeComp" class="button">dispose composite (repeated calls are safe)</button>
+</div>
+
+<h2>4. Original geometry tools (must keep working)</h2>
+<div class="row">
+    <button id="intersections" class="button">find intersections</button>
+    <button id="boxes" class="button">bounding boxes</button>
+    <button id="hulls" class="button">convex hulls</button>
+    <button id="image" class="button">get image</button>
+    <button id="clearMarks" class="button">clear bbox / hull / intersection marks</button>
+</div>
+
+<div id="container"></div>
+<div id="img" style="border-top:1px solid #565656"></div>
+
+<h2>Verification log</h2>
+<div id="log"></div>
+
+<script src="../build/Geometrize.js"></script>
+<script>
+(function() {
+"use strict";
+document.getElementById('ver').innerHTML = Geometrize.VERSION;
+const {
+    Scene2D, Shape2D, CompositeCurve, ParametricCurve, Ellipse, Circle,
+    Arc, QBezier, CBezier, Line, Polyline, Polygon, Rect, Point2D, Matrix2D
+} = Geometrize;
+
+const logEl = document.getElementById('log');
+function log(msg, cls) {
+    const span = document.createElement('div');
+    span.className = cls || 'info';
+    span.appendChild(document.createTextNode(msg));
+    logEl.insertBefore(span, logEl.firstChild);
+}
+function approx(a, b, eps) { return Math.abs(a - b) <= (eps || 1e-6); }
+
+// expected values: aggregate each child transformed by the composite matrix
+function expectedBB(comp) {
+    const m = comp.matrix;
+    const bb = {xmin:Infinity, ymin:Infinity, xmax:-Infinity, ymax:-Infinity};
+    comp.curves.forEach((c) => {
+        const b = c.transform(m, true).getBoundingBox();
+        bb.xmin = Math.min(bb.xmin, b.xmin); bb.ymin = Math.min(bb.ymin, b.ymin);
+        bb.xmax = Math.max(bb.xmax, b.xmax); bb.ymax = Math.max(bb.ymax, b.ymax);
+    });
+    return bb;
+}
+function expectedLength(comp) {
+    const m = comp.matrix;
+    return comp.curves.reduce((l, c) => l + c.transform(m, true).length, 0);
+}
+function expectedPolyline(comp) {
+    const m = comp.matrix;
+    const pts = [];
+    comp.curves.forEach((c) => pts.push.apply(pts, c.transform(m, true).polylinePoints()));
+    return pts;
+}
+function bbEq(a, b) {
+    return approx(a.xmin,b.xmin) && approx(a.xmax,b.xmax) && approx(a.ymin,b.ymin) && approx(a.ymax,b.ymax);
+}
+// verify all cached derived results match fresh per-curve transformed aggregation
+function verifyDerived(comp, label) {
+    if (!comp.curves) { log(label + ': curves is null -> safe empty reads', 'ok'); return; }
+    const bbOk = bbEq(comp.getBoundingBox(), expectedBB(comp));
+    const lenOk = approx(comp.length, expectedLength(comp), 1e-6);
+    const pl = comp.polylinePoints(), ple = expectedPolyline(comp);
+    const plOk = pl.length === ple.length &&
+        pl.every((p, i) => approx(p.x, ple[i].x) && approx(p.y, ple[i].y));
+    const hull = comp.getConvexHull();
+    const hullPts = [];
+    comp.curves.forEach((c) => hullPts.push.apply(hullPts, c.transform(comp.matrix, true)._hull));
+    const hullOk = hull.length >= 3 && hullPts.every((p) => insideConvex(hull, p));
+    const allOk = bbOk && lenOk && plOk && hullOk;
+    log(label + ': bbox=' + (bbOk?'OK':'BAD') +
+        ' length=' + (lenOk?'OK':'BAD') +
+        ' polyline=' + (plOk?'OK':'BAD') +
+        ' hull=' + (hullOk?'OK':'BAD') +
+        ' (curves=' + comp.curves.length + ', length=' + comp.length.toFixed(3) + ')',
+        allOk ? 'ok' : 'bad');
+}
+function insideConvex(hull, p) {
+    let sign = 0;
+    for (let i = 0; i < hull.length; i++) {
+        const a = hull[i], b = hull[(i+1) % hull.length];
+        const cross = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+        if (Math.abs(cross) > 1e-6) {
+            const s = cross > 0 ? 1 : -1;
+            if (sign === 0) sign = s;
+            else if (s !== sign) return false;
+        }
+    }
+    return true;
+}
+
+// ----- scene with the same supporting objects as intersect.html -----
+const scene = Scene2D(document.getElementById('container'), -40, -40, 320, 300);
+const spiral = ParametricCurve((t) => ({x:190 + t*50*Math.cos(t*6*Math.PI), y:80 + t*50*Math.sin(t*6*Math.PI)}));
+const ellipse = Ellipse([40,40], 30, 10, -45);
+const circle = Circle([250,220], 12);
+const arc = Arc([100,100], [170,90], 30, 10, 30, 0, 1);
+const qbezier = QBezier([[80,110], [120,40], [160,120]]);
+const cbezier = CBezier([[100,80], [160,40], [100,40], [120,80]]);
+
+// the composite curve under test
+function makeComposite() {
+    return CompositeCurve([
+        Line([20,100], [40,100]),
+        Arc([40,100], [40,80], 10, 10, 0, 0, 0),
+        QBezier([[40,80],[20,100],[60,120]]),
+        Circle([70, 100], 6)
+    ]).setStyle('stroke', 'blue');
+}
+let comp = makeComposite();
+
+const line1 = Line([20,20], [60,60]).setStyle('stroke', 'blue');
+const line2 = Line([50,2], [20,70]).setStyle('stroke', 'green');
+const line3 = Line([60,160], [300,0]).setStyle('stroke', 'orange');
+const line4 = Line([60,120], [300,-40]).setStyle('stroke', 'cyan');
+const shape = Shape2D([line1, line2, Shape2D([line3, line4])]);
+
+scene.add(spiral);
+scene.add(ellipse);
+scene.add(circle);
+scene.add(arc);
+scene.add(qbezier);
+scene.add(cbezier);
+scene.add(comp);
+scene.add(line1);
+scene.add(line2);
+scene.add(line3);
+scene.add(line4);
+scene.add(shape);
+
+// marks drawn by the original tools (kept separate so they can be cleared)
+let marks = [];
+function addMark(o) { marks.push(o); scene.add(o); }
+function clearMarks() {
+    marks.forEach((m) => { scene.remove(m); m.dispose(); });
+    marks = [];
+}
+
+// ----- 1. matrix -----
+let moved = false;
+document.getElementById('matrixMove').addEventListener('click', () => {
+    if (!comp.curves) { log('composite has no curves; restore them first', 'bad'); return; }
+    moved = !moved;
+    // warm caches first to prove stale values are not served afterwards
+    comp.getBoundingBox(); comp.length; comp.polylinePoints(); comp.getConvexHull();
+    comp.setMatrix(moved
+        ? Matrix2D.translate(120, 60).mul(Matrix2D.rotate(15))
+        : Matrix2D.translate(60, 120));
+    verifyDerived(comp, 'matrix change');
+}, false);
+document.getElementById('matrixReset').addEventListener('click', () => {
+    if (!comp.curves) { log('composite has no curves; restore them first', 'bad'); return; }
+    comp.setMatrix(Matrix2D.eye());
+    verifyDerived(comp, 'matrix reset');
+}, false);
+
+// ----- 2. child internal changes -----
+document.getElementById('childPoint').addEventListener('click', () => {
+    if (!comp.curves) { log('composite has no curves; restore them first', 'bad'); return; }
+    const line = comp.curves[0];
+    line.start.x = line.start.x > 30 ? 20 : line.start.x + 25;
+    verifyDerived(comp, 'child control point change');
+}, false);
+document.getElementById('childRadius').addEventListener('click', () => {
+    if (!comp.curves) { log('composite has no curves; restore them first', 'bad'); return; }
+    const c = comp.curves[3];
+    c.radius = c.radius > 9 ? 6 : c.radius + 6;
+    verifyDerived(comp, 'child radius change');
+}, false);
+document.getElementById('childAngle').addEventListener('click', () => {
+    if (!comp.curves) { log('composite has no curves; restore them first', 'bad'); return; }
+    const a = comp.curves[1];
+    a.angle = (a.angle + 45) % 360;
+    verifyDerived(comp, 'child arc angle change');
+}, false);
+
+// ----- 3. array add / remove / null / dispose -----
+document.getElementById('addCurve').addEventListener('click', () => {
+    if (!comp.curves) { log('composite has no curves; restore them first', 'bad'); return; }
+    const y = 60 + comp.curves.length * 12;
+    const extra = Line([150, y], [210, y]).setStyle('stroke', 'magenta');
+    comp.curves.push(extra);
+    verifyDerived(comp, 'push curve');
+}, false);
+document.getElementById('removeCurve').addEventListener('click', () => {
+    if (!comp.curves || !comp.curves.length) { log('nothing to remove', 'info'); return; }
+    const removed = comp.curves[comp.curves.length - 1];
+    comp.curves.pop();
+    // prove the removed child no longer refreshes this composite
+    comp.isChanged(false);
+    const before = comp.isChanged();
+    if (removed instanceof Line) removed.start.x = -500;
+    else if (removed.radius) removed.radius = removed.radius + 50;
+    const after = comp.isChanged();
+    log('remove curve: composite flagged after detached child mutates? ' + after +
+        ' (expected false; listeners left on removed child=' +
+        ((removed.$cb && removed.$cb.length) ? removed.$cb.length : 0) + ')',
+        after === before ? 'ok' : 'bad');
+    if (comp.curves) verifyDerived(comp, 'after removal');
+}, false);
+document.getElementById('nullCurves').addEventListener('click', () => {
+    comp.curves = null;
+    let err = null;
+    try {
+        const bb = comp.getBoundingBox(), h = comp.getConvexHull(),
+              len = comp.length, pl = comp.polylinePoints(), pts = comp.points;
+        log('curves=null reads: bbox xmin=' + bb.xmin + ' hull=' + h.length +
+            ' length=' + len + ' polyline=' + pl.length + ' points=' + pts.length, 'ok');
+    } catch (e) { err = e.message; }
+    if (err) log('curves=null threw: ' + err, 'bad');
+}, false);
+document.getElementById('restoreCurves').addEventListener('click', () => {
+    if (comp.curves) { log('curves already present', 'info'); return; }
+    comp.curves = [
+        Line([20,100], [40,100]),
+        Arc([40,100], [40,80], 10, 10, 0, 0, 0),
+        QBezier([[40,80],[20,100],[60,120]]),
+        Circle([70, 100], 6)
+    ];
+    comp.setMatrix(Matrix2D.eye());
+    verifyDerived(comp, 'curves restored');
+}, false);
+document.getElementById('disposeComp').addEventListener('click', () => {
+    let err = null, n = 0;
+    try {
+        comp.dispose();
+        comp.dispose(); // repeated dispose must not throw
+        n = 2;
+    } catch (e) { err = e.message; }
+    log('dispose x' + n + ': ' + (err ? ('threw ' + err) : 'no throw, child listeners detached'),
+        err ? 'bad' : 'ok');
+    // build a fresh one so the other buttons keep working
+    if (!err) {
+        scene.remove(comp);
+        comp = makeComposite();
+        scene.add(comp);
+        log('a fresh CompositeCurve was added back to the scene', 'info');
+    }
+}, false);
+
+// ----- 4. original tools, unchanged behaviour -----
+let intersections = [];
+document.getElementById('intersections').addEventListener('click', () => {
+    intersections.forEach((p) => { scene.remove(p); p.dispose(); });
+    intersections = scene.getIntersections();
+    intersections.forEach((p) => addMark(p.setStyle('stroke', 'red').setStyle('stroke-width', 2)));
+    log('intersections found: ' + intersections.length, 'info');
+}, false);
+document.getElementById('boxes').addEventListener('click', () => {
+    const draw = (s, color) => {
+        const bb = s.getBoundingBox();
+        addMark(Rect([bb.xmin,bb.ymin],[bb.xmax,bb.ymax]).setStyle('stroke', color||'red'));
+    };
+    draw(circle, 'orange'); draw(ellipse, 'red'); draw(spiral, 'turquoise');
+    draw(arc, 'blue'); draw(qbezier, 'cyan'); draw(cbezier, 'magenta');
+    if (comp.curves) draw(comp, 'yellow');
+    log('bounding boxes drawn', 'info');
+}, false);
+document.getElementById('hulls').addEventListener('click', () => {
+    const draw = (s, color) => addMark(Polygon(s.getConvexHull()).setStyle('stroke', color||'red'));
+    draw(circle, 'orange'); draw(ellipse, 'red'); draw(spiral, 'turquoise');
+    draw(arc, 'blue'); draw(qbezier, 'cyan'); draw(cbezier, 'magenta');
+    if (comp.curves) draw(comp, 'yellow');
+    log('convex hulls drawn', 'info');
+}, false);
+document.getElementById('image').addEventListener('click', () => {
+    const img = scene.toIMG();
+    document.getElementById('img').innerHTML =
+        '<img src="' + img + '" style="position:relative;display:block;width:400px;height:auto;margin:8px auto;border:1px solid black" />';
+}, false);
+document.getElementById('clearMarks').addEventListener('click', () => {
+    clearMarks();
+    intersections = [];
+    log('marks cleared', 'info');
+}, false);
+
+log('ready: ' + comp.curves.length + ' child curves in the composite', 'ok');
+})();
+</script>
+</body></html>
