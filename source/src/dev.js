@@ -54,7 +54,7 @@ window.abyssal = {
   play: (s) => { meChoose(s); meSync(); hudWho(); return me ? [me.x, me.y, me.z] : null; },
   // the collision fields at the nose of the player's creature: [rock (above 0: inside), metres to the ship's timbers]
   nose: () => { const L = CRIT[me.s].len * 0.45, cp = cos(me.pit), x = me.x + cos(me.yaw) * cp * L, y = me.y + sin(me.pit) * L, z = me.z + sin(me.yaw) * cp * L; return [rockD(x, y, z), shipD(x, y, z), shipR(me.s)]; },
-  drive: (n, mf, mr = 0, dyw = 0, fast = false) => { for (let i = 0; i < n; i++) meStep(1 / 30, dyw, 0, mf, mr, 0, fast); return [me.x, me.y, me.z, me.v, F[CX], F[CY], F[CZ]].map((v) => +v.toFixed(2)); },
+  drive: (n, mf, mr = 0, dyw = 0, fast = false) => { for (let i = 0; i < n; i++) { if (respawning()) meRespawnStep(1 / 30); else meStep(1 / 30, dyw, 0, mf, mr, 0, fast); } return me ? [me.x, me.y, me.z, me.v, F[CX], F[CY], F[CZ]].map((v) => +v.toFixed(2)) : null; },
   picker: (s) => { body.className = 'm'; if (!pickOpen) $('cb').click(); pickShow(s); },
   // the view's pitch and the camera's zoom while playing; the menu as it is laid out (for tests of its fit)
   pitch: (p) => { F[PIT] = p; },
@@ -69,7 +69,9 @@ window.abyssal = {
   floor: (x, z) => floorBelow(x, min(seaBase(x) + 22, -2), z, seaBase(x) - 60),
   block: (on) => { me.gur = !!on; },
   rivalHp: (hp) => { for (const b of bots) if (!b.me && b.s === 0) b.hp = hp; },
-  sim: (n) => { botHold = false; for (let i = 0; i < n; i++) { meStep(1 / 30, 0, 0, 0, 0, 0, false); botStep(1 / 30); } },
+  sim: (n) => { botHold = false; for (let i = 0; i < n; i++) { if (respawning()) meRespawnStep(1 / 30); else meStep(1 / 30, 0, 0, 0, 0, 0, false); botStep(1 / 30); } },
+  // the respawn chain: whether it is running; step it by dt seconds (the frame loop does this while it runs)
+  respawn: (dt) => { if (dt) meRespawnStep(dt); return respawning(); },
   fight: () => ({ hp: +meHP.toFixed(3), lost: meLost, down: +meDown.toFixed(2), back: me ? me.dead || 0 : -1, msg: meMsg, at: me ? [+me.x.toFixed(2), +me.z.toFixed(2)] : null, rivals: bots.filter((b) => !b.me && b.s === 0 && !b.gone).map((b) => ({ hp: +(b.hp === undefined ? 1 : b.hp).toFixed(3), lost: b.lost || 0, dead: b.dead ? 1 : 0, d: +hypot(b.x - me.x, b.z - me.z).toFixed(2) })) }),
   life: (hp) => { if (hp !== undefined) meHP = hp; return [+meHP.toFixed(3), meLost, meMsg, me ? me.s : -1]; },
   shade: (k) => { shadeK = k; },

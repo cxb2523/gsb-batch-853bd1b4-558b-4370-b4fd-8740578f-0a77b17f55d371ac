@@ -171,6 +171,7 @@ function mkSound(ac) {
     const s = clamp(1 + ly / 30, 0, 1); wash.gain.setTargetAtTime(0.25 + 0.55 * s * s, t, 0.5);
     for (const b of bots) if (b.gur) gurgle(b, t);
     while (sfx.length) { // what the creature in play has just done or suffered (bots.js: survival)
+      if (respawning()) { sfx.length = 0; break; } // a respawn silences what belonged to the old individual
       const [k, sp] = sfx.shift();
       if (k === 'bite') bite(sp, t);
       if (k === 'eat') for (let i = 0; i < 3; i++) sing(voice(gurS, t + 0.12 + i * 0.07, 0), t + 0.12 + i * 0.07, [500 + i * 150, 900 + i * 220], 0.06, GURVOL * 0.7, 0.008, 0.03);

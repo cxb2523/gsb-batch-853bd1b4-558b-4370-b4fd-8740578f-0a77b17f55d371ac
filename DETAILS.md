@@ -110,6 +110,15 @@ the whale leap when they break the surface at speed.
 food restores it, and each bite you take removes a chunk. At zero the creature dies and you come back as a new one
 of the same species. The left mouse button uses the mouth:
 
+**Dying and coming back** is one chain that every part of the game follows (`meRespawnBegin` / `meRespawnStep` /
+`meRespawnSpawn` in `bots.js`). When the health runs out, the old individual leaves the sea at once and the creature
+module says so (`respawnEmit`): for a moment (`RESPAWN_HOLD`, 1.6 s) the camera stays where the death happened, the
+input is frozen, the sonar goes quiet and the old individual's sounds are silenced, and network or bot messages meant
+for it are discarded so they cannot write its state back into the new one. Then a new individual of the same species
+appears in open water of its species' depths near where the old one died, and input, camera, sonar and sound resume
+together. A death inside that window does not start a second chain. The checks of all this are in
+`source/test/respawn.test.mjs` (`npm test` in `source`).
+
 - A hunter eats any creature within reach that is no longer than 60% of its own length.
 - The fry and the chromis pick at plankton. The whale filters it as it swims.
 - The crab strikes another crab nearby, and the other crab fights back. With no crab nearby, it picks food off the

@@ -437,7 +437,8 @@ function frame(now) {
     if (kz && me) meZoom = clamp(meZoom + kz * dt * 1.3, 0, 2); // a phone's camera button is held
     meAway = menu; meHeld = !menu && kbt > 0;
     netFrame(dt);
-    if (me && menu) { /* the creature waits while the menu is up */ }
+    if (respawning()) meRespawnStep(dt); // dead and coming back: input and the camera are frozen until the new individual is there (bots.js)
+    else if (me && menu) { /* the creature waits while the menu is up */ }
     else if (me) meStep(dt, dyw, dpt, tf || kf - kb, tr || kr - kl, ku - kd, ks || tfast); // playing a creature (bots.js)
     else {
     const yaw = F[YAW] + dyw; let pitch = F[PIT] - dpt; pitch = pitch < -1.55 ? -1.55 : pitch > 1.55 ? 1.55 : pitch;
@@ -455,7 +456,7 @@ function frame(now) {
   // the world follows the camera: tiles ahead are started, finished ones come in
   moveWindow(F[CX], F[CZ]); pump(false);
   if (!menu || bots.length) botStep(dt); // the creatures live on behind the menu once they are there
-  if (!menu && !OFF) { sonarDraw($('sn'), dt); if (me) { $('sb').style.width = round(meStamina * 100) + '%'; const h = clamp(meHP, 0, 1); $('hf').style.width = round(h * 100) + '%'; $('hf').style.background = h < 0.25 ? '#ff5e5b' : h < 0.5 ? '#ffc061' : '#7fe08a'; $('hb').className = meHurtT > -0.4 ? 'h' : ''; $('hm').textContent = meMsgT > 0 ? meMsg : ''; } const on = netOn ? 'Online · ' + (netNames.size + 1) + ' in the sea' : ''; if (on !== netShown) $('hn').textContent = netShown = on; }
+  if (!menu && !OFF) { sonarDraw($('sn'), dt); if (me) { $('sb').style.width = round(meStamina * 100) + '%'; const h = clamp(meHP, 0, 1); $('hf').style.width = round(h * 100) + '%'; $('hf').style.background = h < 0.25 ? '#ff5e5b' : h < 0.5 ? '#ffc061' : '#7fe08a'; $('hb').className = meHurtT > -0.4 ? 'h' : ''; } $('hm').textContent = meMsgT > 0 ? meMsg : ''; const on = netOn ? 'Online · ' + (netNames.size + 1) + ' in the sea' : ''; if (on !== netShown) $('hn').textContent = netShown = on; }
   if (menu) pickDraw(now);
   {
     // the haze reaches as far as the setting says, but never past what is loaded: quick to close, slow to open
@@ -490,10 +491,13 @@ const key = (e, v) => {
     }
   }
 };
-// behind the menu only the stats and mute keys work
-addEventListener('keydown', (e) => { if (e.target && e.target.tagName === 'INPUT') return; if (menu && e.code !== 'KeyH' && e.code !== 'KeyM') return; sound(); key(e, 1); });
+// behind the menu only the stats and mute keys work; while a respawn runs the input is frozen (the same two excepted)
+addEventListener('keydown', (e) => { if (e.target && e.target.tagName === 'INPUT') return; if (menu && e.code !== 'KeyH' && e.code !== 'KeyM') return; if (respawning() && e.code !== 'KeyH' && e.code !== 'KeyM') return; sound(); key(e, 1); });
 addEventListener('keyup', (e) => key(e, 0));
 const release = () => { kf = kb = kl = kr = ku = kd = ks = kg = kbt = 0; tId = jId = sId = -1; tN = jmx = jmy = kz = 0; $('tj').style.display = ''; };
+// a death lets go of every key and finger at once, so the new individual does not inherit a held control;
+// and once it is there, the lines at the bottom left are made to match it again
+onRespawn((phase) => { if (phase === 'die') release(); else hudWho(); });
 // the right mouse button: the creature in play gurgles for as long as it is held; the left: it bites, strikes, feeds (bots.js)
 let kg = 0, kbt = 0, kz = 0;
 addEventListener('mousedown', (e) => { if (e.button === 0 && !menu && document.pointerLockElement === canvas) kbt = 1; });

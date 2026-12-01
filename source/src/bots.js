@@ -458,6 +458,7 @@ function sonarDraw(cv, dt) {
   if (cv.width !== round(w * d)) { cv.width = round(w * d); cv.height = round(w * d); }
   const x = cv.getContext('2d'), cx = w / 2, R = w / 2 - 2, cy = R + 2;
   x.setTransform(d, 0, 0, d, 0, 0); x.clearRect(0, 0, w, w);
+  if (respawning()) return; // silent while the new individual is readied: no echoes of the old one's sea
   let g = x.createRadialGradient(cx, cy, 0, cx, cy, R);
   g.addColorStop(0, 'rgba(60,190,200,0.20)'); g.addColorStop(0.55, 'rgba(40,150,170,0.13)'); g.addColorStop(0.85, 'rgba(30,120,140,0.05)'); g.addColorStop(1, 'rgba(30,120,140,0)');
   x.fillStyle = g; x.beginPath(); x.arc(cx, cy, R, 0, TAU); x.fill();
@@ -517,10 +518,49 @@ function meBurst() {
 }
 try { const v = localStorage.abyssalMe; if (v !== undefined && v !== null && v !== '' && +v >= -1 && +v < CRIT.length) mePick = +v | 0; } catch {}
 function meChoose(s) { mePick = s; keep('abyssalMe', s); }
+// ---------------------------------------------------------------- respawn
+// Dying and coming back is one chain that every module follows, and this is its head. When the health runs out
+// (meLifeStep, survival below) meRespawnBegin says so (respawnEmit 'die'): the frame loop freezes the input and
+// the camera where they are (main.js), the sonar goes quiet (sonarDraw), the old individual's sounds are dropped
+// (sfx here, and audio.js), and network or bot messages that arrive for it are discarded (net.js, meHurt).
+// meRespawnStep counts the hold down (the frame loop calls it while the freeze lasts); meRespawnSpawn then places
+// the new individual of the same species and says so ('spawn'), and everything resumes together. While the chain
+// runs no second one can start: deaths inside the window merge into the one respawn.
+const RESPAWN_HOLD = 1.6; // seconds between the death and the new individual: camera held, input dead, sonar and sound silent
+let meRespawn = 0, meRespawnS = -1;
+const respawning = () => meRespawn > 0;
+const respawnLs = [];
+const onRespawn = (fn) => respawnLs.push(fn);
+const respawnEmit = (phase) => { for (const f of respawnLs) f(phase); };
+// the old individual leaves the sea at once; the camera stays where it died until the new one is there
+function meRespawnBegin() {
+  if (meRespawn > 0 || !me) return; // one respawn at a time
+  meRespawn = RESPAWN_HOLD;
+  const s = me.s, why = meHurtT > -1.5 && meCause ? meCause : 'Starved';
+  meDown = 0; meKX = meKZ = 0; meCause = '';
+  for (const b of bots) if (b.tgt === me) { b.tgt = null; b.mode = 0; b.cool = brr(8, 14); }
+  const i = bots.indexOf(me); if (i >= 0) { bots[i] = bots[bots.length - 1]; bots.pop(); }
+  me = null; meRespawnS = s; sfx.length = 0; // its sounds die with it
+  meSay(why + ' · a new ' + CRITNAME[s].toLowerCase() + ' soon');
+  respawnEmit('die');
+}
+// the hold over: a new individual of the same species, in open water of its own depths near where the old one died
+function meRespawnSpawn() {
+  const s = meRespawnS; meRespawnS = -1; meRespawn = 0;
+  meHP = s === CRAB ? 0.3 : 0.6; meLost = s === CRAB ? (Math.random() < 0.5 ? 1 : 2) : 0; meClawT = 0; meStamina = 1; meHurtT = -9; meCause = '';
+  mePick = s; meSync(); // (a respawn is always the same species, whatever the panel was left on)
+  const p = botPlace(s, 3, 16, brnd() * TAU, PI); // a safe place: the species' own depths, clear of rock and the ship's timbers
+  if (me && p) { me.x = p[0]; me.y = p[1]; me.z = p[2]; }
+  meSay('A new ' + CRITNAME[s].toLowerCase() + ' now'); fx('hurt');
+  respawnEmit('spawn');
+}
+// one frame of the hold, from the frame loop while input and the camera are frozen
+function meRespawnStep(dt) { meMsgT -= dt; if (meRespawn > 0 && (meRespawn -= dt) <= 0) meRespawnSpawn(); }
 // how far behind its creature the camera rides
 const meFar = (s) => 1.3 + CRIT[s].len * (s === CRAB ? 3.2 : 1.9);
 // makes the creature in play match the choice: at the camera's place, looking where it looks
 function meSync() {
+  if (meRespawn > 0) return; // (a respawn in progress places the new individual itself, in meRespawnSpawn)
   if (me && me.s === mePick) return;
   if (me) { const i = bots.indexOf(me); if (i >= 0) { bots[i] = bots[bots.length - 1]; bots.pop(); } me = null; }
   if (mePick < 0) return;
@@ -739,24 +779,18 @@ const sfx = [], fx = (k, s) => { if (sfx.length < 8) sfx.push([k, s]); }; // (so
 const meSay = (t) => { meMsg = t; meMsgT = 4; };
 const aName = (s) => 'a ' + CRITNAME[s].toLowerCase();
 const meFeed = (k) => { meHP = min(1, meHP + k); };
-// one frame of it; true if the creature died and a new one took its place
+// one frame of it; true if the creature died and the respawn chain took over
 function meLifeStep(dt) {
   meActT -= dt; meMsgT -= dt; meHurtT -= dt;
+  if (respawning()) return true; // (the frame loop runs meRespawnStep instead; a stray call cannot start a second chain)
   // (on its back it does not starve; left alone it gets up)
   if (meDown > 0) { meDown -= dt; if (meDown <= 0 && meHP > 0) { meHP = 0.25; me.dead = 0; meLost = 3; meClawT = 0; meSay('Back on your feet · both claws lost'); } } else meHP -= dt / (POPK < 1 ? 840 : 420); // (few creatures to eat: it drains half as fast)
   if (meLost && meDown <= 0) { if ((meClawT += dt) >= CLAWT) { meClawT = 0; meLost = growClaw(meLost); meSay(meLost ? 'A claw has grown back' : 'Both claws are back'); } } else meClawT = 0;
-  if (meHP <= 0) {
-    meDown = 0; meKX = meKZ = 0;
-    const s = me.s, why = meHurtT > -1.5 && meCause ? meCause : 'Starved';
-    for (const b of bots) if (b.tgt === me) { b.tgt = null; b.mode = 0; b.cool = brr(8, 14); }
-    const i = bots.indexOf(me); if (i >= 0) { bots[i] = bots[bots.length - 1]; bots.pop(); } me = null;
-    meHP = s === CRAB ? 0.3 : 0.6; meLost = s === CRAB ? (Math.random() < 0.5 ? 1 : 2) : 0; meClawT = 0; meStamina = 1; meCause = ''; meSync(); meSay(why + ' · a new ' + CRITNAME[s].toLowerCase() + ' now'); fx('hurt');
-    return true;
-  }
+  if (meHP <= 0) { meRespawnBegin(); return true; }
   if (meHeld && meDown <= 0) meAct();
   return false;
 }
-function meHurt(d, s) { if (!me || meAway) return; meHP -= d; meHurtT = 0; meCause = 'Eaten by ' + aName(s); meSay('Bitten by ' + aName(s)); fx('hurt'); }
+function meHurt(d, s) { if (!me || meAway || respawning()) return; meHP -= d; meHurtT = 0; meCause = 'Eaten by ' + aName(s); meSay('Bitten by ' + aName(s)); fx('hurt'); }
 // a hunter has caught up with its prey
 function botBite(a, t) {
   a.snap = 0.28;
@@ -765,7 +799,7 @@ function botBite(a, t) {
   else t.gone = true;
 }
 function crabStrikesBack(b) {
-  if (meAway) return;
+  if (meAway || respawning()) return;
   const blk = meBlocks();
   meHurt((b.lost ? STRIKE1 : STRIKE) * 0.5 * (blk ? BLOCK : 1), CRAB); meCause = 'Beaten by a crab'; meSay(blk ? 'Blocked a crab\'s strike' : 'Struck by a crab');
   [meKX, meKZ] = shove(me, b.x, b.z);

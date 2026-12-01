@@ -36,7 +36,8 @@ function netHear(m) {
   else if (m.t === 'out') { netNames.delete(m.id); netDrop(m.id); }
   // (the connection is closed and tried again every few seconds: said once, and again when a place has come free)
   else if (m.t === 'full') { if (!netFull) meSay('The sea is full · playing alone'); netFull = true; }
-  else if (m.t === 'bit' && me && !meAway) {
+  // (a message meant for the individual that just died is dropped: it must not write its state back into the new one)
+  else if (m.t === 'bit' && me && !meAway && !respawning()) {
     // bitten by another player (the server has checked that it could): as a hunter's bite. A crab's strike (see the
     // fight of crabs, bots.js) shoves, may cost a claw unless it was blocked (m.blk), and at nothing leaves the crab
     // on its back for the other to eat; any other bite at nothing is the end, and feeds the biter.
@@ -48,10 +49,10 @@ function netHear(m) {
       if (!m.blk && Math.random() < CLAWP && meLost !== 3) { meLost = loseClaw(meLost); meSay('Lost a claw to ' + who); }
       if (meHP <= 0) meBeaten(who);
     } else if (meHP <= 0) netSend({ t: 'ate' });
-  } else if (m.t === 'eaten' && me && !meAway && meDown > 0) {
+  } else if (m.t === 'eaten' && me && !meAway && meDown > 0 && !respawning()) {
     // beaten and on its back, and the other crab has eaten it
     meHP = 0; meHurtT = 0; meCause = 'Eaten by ' + netWho(m.from); fx('hurt');
-  } else if (m.t === 'fed') { meFeed(m.gain); meSay('Ate ' + netWho(m.id)); fx('eat'); }
+  } else if (m.t === 'fed' && !respawning()) { meFeed(m.gain); meSay('Ate ' + netWho(m.id)); fx('eat'); }
 }
 // the players near, ten times a second: [2, 0, count] then for each [id, species, flags, talk, 0, x, y, z, yaw, pitch, speed]
 function netPacket(buf) {
