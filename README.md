@@ -85,6 +85,7 @@ Open the URL, pick a trainer and press **enter the room**: the click is what let
 | Rock, paper, scissors | Two players close by, in the same scene; the room keeps the secret picks and every invite and match in its storage, and tells only the two players (`worker/rps.js`, `src/rps.js`); the rules are a pure, tested module (`src/rps-rules.js`) | [ADR 018](docs/adr/018-private-rock-paper-scissors.md) |
 | Links and likes on a profile | GitHub (the proven login, only when its owner ticks it), a LinkedIn handle and one `https` site, checked by the same rules on both sides (`worker/links.js`); a like is a row of `profile_likes` in D1 whose primary key is the pair of accounts, so one per account | [ADR 019](docs/adr/019-profile-links-and-likes.md) |
 | Graphics quality | Client-side **settings panel** (`#quality`) and **L** preset toggle (`full` / `low` / `custom`), persisted in `localStorage`: dynamic shadows, lighting effects, rain particles, ambient animations, 75% resolution, and 30 fps cap | [ADR 020](docs/adr/020-client-side-graphics-quality.md) |
+| Quality across scenes | One quality state, **re-applied on every scene build** (`useWorld` → `applyQuality`) and on `storage` changes, so scene switches and reloads keep it; the panel's badge and highlights come from the effective values; shadows-off clears every lamp caster (not just the shadow map), and a Lago lamp built under low quality gets no shadow map or halo, created again when quality goes up — no duplicate or stale lamp registrations | [ADR 021](docs/adr/021-graphics-quality-across-scenes.md) |
 | Admin | Secret `ADMIN_PASSWORD`, checked in the room object in constant time, few tries per connection | [SECURITY.md](SECURITY.md) |
 
 **Scenes.** Every scene is served by the same Durable Object, which keeps each connection's scene on its socket ([ADR 016](docs/adr/016-scenes-share-one-durable-object.md)); a portal (a box at a map edge, in [`src/scenes.js`](src/scenes.js)) closes the socket, swaps the scene and joins the next one behind a short fade. The town is loaded once and kept out of the scene while you're away, so only one place is drawn at a time.
@@ -120,7 +121,7 @@ worker/social.js    medals, friends and private chat (methods of the Room)
 worker/rps.js       rock, paper, scissors between two players (methods of the Room)
 worker/links.js     what a profile's links may be (pure, tested; the profile screen uses it too)
 worker/accounts.js  accounts and sessions, in D1
-scripts/            deploy-your-own, README image rendering
+scripts/            deploy-your-own, README image rendering, the offline quality sample
 docs/               PRD, spec, ADRs, README images and real gameplay screenshot
 ```
 

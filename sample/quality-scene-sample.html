@@ -1,0 +1,182 @@
+<!doctype html>
+<!--
+  Offline sample: proves graphics quality is one state that survives scene switches.
+  Loads the real game in a same-origin iframe, then for each quality (low / a custom mix / full)
+  switches lobby <-> lago twice and compares three sources that must always agree:
+    - what the settings panel shows (badge + which buttons are highlighted),
+    - what the renderer is actually doing (pixel ratio, shadows, glows, rain, splash, fps cap),
+    - what is persisted in localStorage.
+  Serve it from the dev server (it needs the game's DEV-only window.__lofi handle) and see
+  scripts/quality-scene-sample.mjs, which runs it headless and checks the JSON report below.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>quality across scenes — sample</title>
+<style>
+  body { margin: 0; font: 13px/1.4 monospace; background: #11131b; color: #d7d9e3; }
+  #report { white-space: pre-wrap; padding: 12px; }
+  #frame { width: 900px; height: 560px; border: 1px solid #333; }
+</style>
+</head>
+<body>
+<pre id="report">running…</pre>
+<iframe id="frame" src="/"></iframe>
+<script type="module">
+const out = document.getElementById("report");
+const frame = document.getElementById("frame");
+const say = (s) => (out.textContent = s);
+
+function finish(result, payload) {
+  document.body.dataset.result = result;
+  say(JSON.stringify(payload, null, 1));
+}
+function fail(err) {
+  finish("error", { pass: false, error: typeof err === "string" ? err : err?.stack || String(err) });
+}
+frame.addEventListener("error", (e) => fail(e.message));
+
+async function waitFor(cond, ms, label) {
+  const t0 = performance.now();
+  for (;;) {
+    try {
+      if (cond()) return;
+    } catch {}
+    if (performance.now() - t0 > ms) throw new Error(`timed out waiting for ${label}`);
+    await new Promise((r) => setTimeout(r, 120));
+  }
+}
+const efps = (cap, mobile) => (cap === "30" ? 30 : cap === "mobile" ? (mobile ? 30 : 0) : 0);
+
+(async () => {
+  try {
+    await new Promise((r) => frame.addEventListener("load", r, { once: true }));
+    const win = () => frame.contentWindow;
+    await waitFor(() => win().__lofi, 30000, "window.__lofi");
+    await waitFor(() => win().__lofi.ready(), 45000, "game ready");
+    const api = () => win().__lofi;
+    const settle = () => new Promise((r) => setTimeout(r, 160));
+    const reset = () => {
+      try { win().localStorage.removeItem("quality"); } catch {}
+      const loaded = new Promise((r) => frame.addEventListener("load", r, { once: true }));
+      win().location.reload();
+      return loaded;
+    };
+
+    // Start on "low" so the first Lago is built while shadows and lighting fx are off: that is
+    // when those objects must not be created at all (no shadow map, no halo sprite).
+    api().setPreset("low");
+    await settle();
+
+    const checks = [];
+    const record = (name, ok, detail) => checks.push({ name, ok: !!ok, detail });
+
+    // one snapshot of the three sources; `expectName` is the preset label that must be shown
+    function snapshot(label, expectName) {
+      const panel = api().panel();
+      const render = api().render();
+      const stored = api().storage();
+      const eff = api().getQuality();
+
+      record(`${label}: panel badge is "${expectName}"`, panel.badge === expectName, `badge=${panel.badge}`);
+      const presetHighlights = expectName === "custom" ? [] : [expectName];
+      record(`${label}: preset highlight`, JSON.stringify(panel.presetsOn) === JSON.stringify(presetHighlights), `presetsOn=${JSON.stringify(panel.presetsOn)}`);
+      for (const [key, value] of Object.entries(eff)) {
+        const shown = (panel.rows[key] || []).map((v) => JSON.parse(v));
+        record(`${label}: row ${key} highlight = effective`, shown.length === 1 && shown[0] === value, `on=${JSON.stringify(shown)} effective=${JSON.stringify(value)}`);
+      }
+
+      record(`${label}: pixel ratio = renderScale`, Math.abs(render.pixelRatio - eff.renderScale) < 1e-6, `pr=${render.pixelRatio} rs=${eff.renderScale}`);
+      record(`${label}: shadowMap.enabled = shadows`, render.shadowMapEnabled === eff.shadows, `enabled=${render.shadowMapEnabled} shadows=${eff.shadows}`);
+      record(`${label}: shadow-casting lamps`, eff.shadows ? render.lampCasters > 0 : render.lampCasters === 0, `casters=${render.lampCasters}`);
+      record(`${label}: lamp glows visible`, eff.lights ? render.glowsVisible > 0 : render.glowsVisible === 0, `glows=${render.glowsVisible}`);
+      record(`${label}: rain draw = expected`, render.rainDraw === render.rainExpected, `draw=${render.rainDraw} expected=${render.rainExpected}`);
+      record(`${label}: splash count = expected`, render.splashInstance === render.splashExpected, `inst=${render.splashInstance} expected=${render.splashExpected}`);
+      record(`${label}: effective fps`, render.effectiveFps === efps(eff.fpsCap, render.isMobile), `fps=${render.effectiveFps} cap=${eff.fpsCap}`);
+      record(`${label}: storage = effective`, JSON.stringify(stored) === JSON.stringify(eff), `stored=${JSON.stringify(stored)} effective=${JSON.stringify(eff)}`);
+
+      return render;
+    }
+    // the render registries + which scene groups are in the scene (leak detectors)
+    const registries = (render) => ({ lampLights: render.lampLights, lampGlows: render.lampGlows, shadowLights: render.shadowLights });
+
+    const qualities = [
+      { name: "low", apply: () => api().setPreset("low") },
+      { name: "custom", apply: () => api().setQuality({ shadows: false, lights: true, rain: 0.35, ambient: true, renderScale: 1, fpsCap: "mobile" }) },
+      { name: "full", apply: () => api().setPreset("full") },
+    ];
+
+    // ---- 1) first Lago built under low: no shadow / no halo for it ----
+    const lobby0 = api().render();
+    await api().travelTo("lago");
+    await settle();
+    const lagoUnderLow = api().render();
+    record("first Lago built under low: lamp light registered", lagoUnderLow.lampLights === lobby0.lampLights + 1, `${lobby0.lampLights} -> ${lagoUnderLow.lampLights}`);
+    record("first Lago built under low: shadow light registered", lagoUnderLow.shadowLights === lobby0.shadowLights + 1, `${lobby0.shadowLights} -> ${lagoUnderLow.shadowLights}`);
+    record("first Lago built under low: halo NOT created", lagoUnderLow.lampGlows === lobby0.lampGlows, `glows ${lobby0.lampGlows} -> ${lagoUnderLow.lampGlows}`);
+    record("first Lago built under low: nothing casts a shadow", lagoUnderLow.lampCasters === 0, `casters=${lagoUnderLow.lampCasters}`);
+    record("first Lago built under low: quality unchanged", JSON.stringify(api().getQuality()) === JSON.stringify(api().getQuality()) && api().preset() === "low", `preset=${api().preset()}`);
+    snapshot("low @lago", "low");
+    await api().travelTo("lobby");
+
+    // ---- 2) re-enable full in the Lago: the lamp's shadow and halo come back, once ----
+    await api().travelTo("lago");
+    await settle();
+    const beforeFull = api().render();
+    api().setPreset("full");
+    await settle();
+    const afterFull = api().render();
+    record("back to full: lake lamp halo created on demand", afterFull.lampGlows === beforeFull.lampGlows + 1, `glows ${beforeFull.lampGlows} -> ${afterFull.lampGlows}`);
+    record("back to full: nothing duplicated (lamps)", afterFull.lampLights === beforeFull.lampLights, `${beforeFull.lampLights} -> ${afterFull.lampLights}`);
+    record("back to full: lake lamp casts a shadow again", afterFull.lampCasters > 0 && afterFull.shadowMapEnabled, `casters=${afterFull.lampCasters}`);
+    await api().travelTo("lobby");
+
+    // ---- 3) each quality, two full rounds: values kept, panel/render/storage agree, no leaks ----
+    const counts = {};
+    for (const q of qualities) {
+      q.apply();
+      await settle();
+      const eff0 = api().getQuality();
+      record(`${q.name}: preset applied`, api().preset() === q.name, `preset=${api().preset()}`);
+      counts[`${q.name} lobby`] = api().render();
+      snapshot(`${q.name} @lobby`, q.name);
+      for (const to of ["lago", "lobby", "lago", "lobby"]) {
+        await api().travelTo(to);
+        await settle();
+        const render = api().render();
+        const group = to === "lago" ? "Lago" : "Lobby";
+        record(`${q.name}: landed in ${to}`, render.sceneId === to && render.inScene.length === 1 && render.inScene[0] === group, `scene=${render.sceneId} in=${JSON.stringify(render.inScene)}`);
+        record(`${q.name}: quality kept across switch`, JSON.stringify(api().getQuality()) === JSON.stringify(eff0), `${JSON.stringify(api().getQuality())} vs ${JSON.stringify(eff0)}`);
+        snapshot(`${q.name} @${to}`, q.name);
+      }
+      counts[`${q.name} end`] = api().render();
+    }
+    for (const q of qualities) {
+      const a = registries(counts[`${q.name} lobby`]);
+      const b = registries(counts[`${q.name} end`]);
+      record(`${q.name}: no lamp registrations leak across switches`, JSON.stringify(a) === JSON.stringify(b), `${JSON.stringify(a)} vs ${JSON.stringify(b)}`);
+    }
+
+    // ---- 4) reload with full stored: startup reads persistence; then low in another tab is seen ----
+    api().setPreset("full");
+    await settle();
+    await reset();
+    await waitFor(() => win().__lofi, 45000, "reload: window.__lofi");
+    await waitFor(() => win().__lofi.ready(), 45000, "reload: game ready");
+    snapshot("after reload @home", "full");
+    const w = win();
+    w.localStorage.setItem("quality", "low"); // what another tab's saveQuality would write
+    w.dispatchEvent(new w.StorageEvent("storage", { key: "quality", newValue: "low" }));
+    await settle();
+    record("storage event: preset adopted", api().preset() === "low", `preset=${api().preset()}`);
+    snapshot("after storage event @home", "low");
+
+    const pass = checks.every((c) => c.ok);
+    finish(pass ? "pass" : "fail", { pass, checks });
+  } catch (e) {
+    fail(e);
+  }
+})();
+</script>
+</body>
+</html>

@@ -5,7 +5,7 @@ import { needsCutout } from "./atlas-cutout.js";
 import { connectRadioToServer, receiveCommand, isMuted } from "./radio.js";
 import { setupSocial } from "./social.js";
 import { createRps } from "./rps.js";
-import { effectiveFps, loadQuality, nextFrameDue, qualityPreset, saveQuality, scaledCount } from "./quality.js";
+import { detectPreset, effectiveFps, isLowPreset, loadQuality, nextFrameDue, normalizeQuality, QUALITY_KEY, qualityPreset, saveQuality, scaledCount } from "./quality.js";
 import { createQualityPanel } from "./quality-ui.js";
 import { createBoard, setupWall } from "./board.js";
 import { createStones } from "./stones.js";
@@ -874,7 +874,25 @@ function mergeParts(parts, castShadow, receiveShadow = false) {
     return mesh;
   });
 }
-function createLampPost(x, z) {
+// The warm halo around a lamp's lantern. Built only when lighting effects are on: under low
+// quality the lake lamp is created without one (see lakeKit().lamp), and a sprite that is later
+// re-enabled gets one back through syncLakeLampGlow().
+function makeLampGlow() {
+  const glow = new THREE.Sprite(
+    new THREE.SpriteMaterial({
+      map: glowTexture,
+      color: "#ffd45e",
+      transparent: true,
+      opacity: 0.35,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    }),
+  );
+  glow.scale.set(6, 6, 1);
+  glow.position.y = 8.2;
+  return glow;
+}
+function createLampPost(x, z, { glow = true } = {}) {
   const g = new THREE.Group();
   const base = new THREE.Mesh(
     new THREE.CylinderGeometry(0.8, 1, 0.7, 6),
@@ -911,19 +929,7 @@ function createLampPost(x, z) {
   light.shadow.mapSize.set(512, 512);
   light.shadow.bias = -0.0005;
   light.shadow.normalBias = 0.05;
-  const glow = new THREE.Sprite(
-    new THREE.SpriteMaterial({
-      map: glowTexture,
-      color: "#ffd45e",
-      transparent: true,
-      opacity: 0.35,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
-    }),
-  );
-  glow.scale.set(6, 6, 1);
-  glow.position.y = 8.2;
-  g.add(glow);
+  if (glow) g.add(makeLampGlow());
   g.add(...iron, lantern, light);
   g.position.set(x, 0, z);
   lobbyRoot.add(g);
@@ -1306,7 +1312,15 @@ const SHADOW_SWAP_MARGIN = 4; // a lamp takes a slot only when this much nearer 
 const SHADOW_FADE = 3; // per second: a third of a second out, as much in
 const shadowLamps = lampLights.filter((l) => l.castShadow); // the road and pond lamps (the fair ones cast none)
 let shadowSwap = null; // { out, in } while one slot changes lamp
+// Shadows turned off (low quality) means no lamp casts one at all. This clears the live slots so the
+// swap manager below does not immediately hand them back; applyQuality calls it when shadows go off
+// and updateShadowLamps (below) returns early every frame while they stay off.
+function clearLampShadows() {
+  shadowSwap = null;
+  for (const l of shadowLamps) l.castShadow = false;
+}
 function updateShadowLamps(at, dt) {
+  if (!quality.shadows) return; // see clearLampShadows: nothing is drawn into a lamp's shadow maps
   const away = (l) => Math.hypot(l.parent.position.x - at.x, l.parent.position.z - at.z);
   const on = shadowLamps.filter((l) => l.castShadow);
   if (on.length !== SHADOW_LAMPS) {
@@ -1914,17 +1928,48 @@ function updateFireflies() {
 // (globally or on touch devices). Saved in localStorage; default is "full". Nothing goes to the server.
 const qualityStore = (() => { try { return localStorage; } catch { return null; } })();
 const shadowLights = [sun, ...lampLights.filter((l) => l.castShadow)]; // the fair lamps never cast one
+let lake = null; // the Lago, built the first time you go there and kept (see "Scenes" below)
 let quality = loadQuality(qualityStore);
 let rainActive = RAIN.count;
 let splashActive = SPLASH;
 let frameDue = 0; // when the next frame may be drawn (frame cap)
+let qualityReady = false; // set once the panel and every singleton applyQuality touches exist
 const qualityBtn = document.querySelector("#quality");
 let qualityPanel = null;
+// The Lago's lamp is built lazily and may lack its halo under low quality (lakeKit().lamp). This
+// keeps that one sprite in step with the current `lights` value; the town's lamps always have one
+// and only get hidden (applied by the lampGlows loop in applyQuality).
+let lakeLampGlow = null; // { sprite, parent } while it exists
+function syncLakeLampGlow() {
+  if (!quality.lights) {
+    if (lakeLampGlow) {
+      lakeLampGlow.sprite.removeFromParent();
+      lakeLampGlow.sprite.material.dispose();
+      lakeLampGlow = null;
+    }
+    return;
+  }
+  if (!lakeLampGlow && lake) {
+    const parent = lake.group;
+    if (parent) {
+      const sprite = makeLampGlow();
+      sprite.material.opacity = currentLook.glowOpacity; // not the creation default
+      parent.add(sprite);
+      lakeLampGlow = { sprite, parent };
+      lampGlows.push(sprite); // so applyLook keeps its opacity in step with the time of day
+    }
+  }
+}
 function applyQuality(init = false) {
   renderer.shadowMap.enabled = quality.shadows;
   // three.js rebuilds the lit materials by itself when the number of shadowed lights changes
-  for (const l of shadowLights) l.castShadow = quality.shadows;
-  if (quality.shadows) markLampShadowsStale(); // drawn again once, where everything stands now
+  const casters = new Set(shadowLights);
+  const lakeLamp = lake ? lampLights.find((l) => l.parent === lake.group) : null;
+  if (lakeLamp) casters.add(lakeLamp); // its shadow is not distance-managed (shadowLamps predates it)
+  for (const l of casters) l.castShadow = quality.shadows;
+  if (!quality.shadows) clearLampShadows(); // hand no lamp back its shadow: see updateShadowLamps
+  else markLampShadowsStale(); // drawn again once, where everything stands now
+  syncLakeLampGlow();
   for (const g of lampGlows) g.visible = quality.lights;
   if (wetReady) applyWet();
   renderer.setPixelRatio(quality.renderScale);
@@ -1947,13 +1992,12 @@ function applyQuality(init = false) {
   qualityPanel?.sync();
 }
 function setQuality(next) {
-  quality = next;
+  quality = normalizeQuality(next); // one canonical state, so the badge and the highlights can't drift
   saveQuality(qualityStore, quality);
   applyQuality();
 }
 function toggleLowPreset() {
-  const isLow = Object.keys(qualityPreset("low")).every((k) => quality[k] === qualityPreset("low")[k]);
-  setQuality({ ...qualityPreset(isLow ? "full" : "low") });
+  setQuality({ ...qualityPreset(isLowPreset(quality) ? "full" : "low") });
 }
 qualityPanel = createQualityPanel({
   button: qualityBtn,
@@ -1961,7 +2005,17 @@ qualityPanel = createQualityPanel({
   onPreset: (mode) => setQuality({ ...qualityPreset(mode) }),
   onChange: (patch) => setQuality({ ...quality, ...patch }),
 });
+qualityReady = true;
 applyQuality(true);
+// Another tab changed the quality: adopt it and re-apply, so every tab shows the same effective
+// state (a reload/reconnect reads it at startup, which is where the initial value comes from).
+addEventListener("storage", (e) => {
+  if (e.key !== QUALITY_KEY) return;
+  const next = loadQuality(qualityStore);
+  if (detectPreset(next) === detectPreset(quality) && Object.keys(next).every((k) => next[k] === quality[k])) return;
+  quality = next;
+  applyQuality();
+});
 addEventListener("keydown", (e) => {
   const typing = ["INPUT", "TEXTAREA"].includes(document.activeElement?.tagName) || document.activeElement?.isContentEditable;
   if (!typing && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "l") toggleLowPreset();
@@ -5517,7 +5571,7 @@ function updateWallPrompt() {
 // of the scene, so it costs nothing to draw, and coming back is instant (no 5 MB model to fetch
 // again). The lake is built the first time you go there, and kept the same way. Each scene is
 // its own room on the server, so its chat and its players are its own.
-let lake = null;
+// (`lake` is declared with the graphics quality above, because applyQuality reads it.)
 let townKit = null; // pieces of the town the lake reuses (its pine, its flower)
 let lobbyWorld = null; // the town's collision data, kept while you're elsewhere
 // the town finished loading (prepareTown): keep its collision data; if you're not there, step back out
@@ -5559,19 +5613,20 @@ function lakeKit() {
     rim: townKit?.rim,
     board: (parent) => createBoard(parent),
     bench: buildBench,
-    // a lamp post like the town's, lit and dimmed by day and night with the town's
+    // a lamp post like the town's, lit and dimmed by day and night with the town's. Its halo is
+    // built only when lighting effects are on (syncLakeLampGlow adds one if they turn back on).
     lamp: (x, z) => {
-      const g = createLampPost(x, z);
+      const g = createLampPost(x, z, { glow: quality.lights });
       g.children.forEach((c) => {
         if (c.isPointLight) {
           c.shadow.autoUpdate = false;
           c.userData.shadowStale = true;
-          c.castShadow = quality.shadows;
-          lampLights.push(c);
-          shadowLights.push(c);
+          c.castShadow = quality.shadows; // no shadow map is built under low quality
+          if (!lampLights.includes(c)) lampLights.push(c);
+          if (!shadowLights.includes(c)) shadowLights.push(c);
         } else if (c.isSprite) {
           c.visible = quality.lights;
-          lampGlows.push(c);
+          if (!lampGlows.includes(c)) lampGlows.push(c);
         }
       });
       return g;
@@ -5603,6 +5658,7 @@ function useWorld(id) {
     // built once the town is loaded: it borrows the town's pieces
     if (!lake && lobbyWorld) {
       lake = createLake(lakeKit());
+      lakeLampGlow = null; // a fresh lake: any halo we tracked belonged to the old one
       applyLook(currentLook);
     }
     lobbyRoot.removeFromParent();
@@ -5619,6 +5675,9 @@ function useWorld(id) {
       lake.seatBoxes.forEach((b) => benchBoxes.push(b));
     } else townMeshes = [];
   }
+  // the scene's lights and objects are (re)built: re-apply the player's quality to whatever this
+  // scene holds, so nothing falls back to a default and the panel matches what is drawn
+  if (qualityReady) applyQuality();
   markLampShadowsStale(); // what the lamps light is another scene's now
   surfaceCache.clear(); // the rain's landing spots were the other scene's
   firefliesPlaced = false;
@@ -5636,11 +5695,15 @@ function checkPortal() {
   const p = portalAt(sceneId, pos.x, pos.z);
   if (p) travel(p);
 }
-// dim the screen, leave this room, swap the scene, join the next room, and light it back up
-async function travel(portal) {
+// dim the screen, leave this room, swap the scene, join the next room, and light it back up.
+// The dev sample passes { connect: false, fast: true }: no room to join (no server) and no
+// cosmetic fade, so the switch is deterministic; the scene rebuild itself is unchanged.
+async function travel(portal, { connect: join = true, fast = false } = {}) {
   travelling = true;
-  travelFade.classList.add("on");
-  await new Promise((r) => setTimeout(r, 260));
+  if (!fast) {
+    travelFade.classList.add("on");
+    await new Promise((r) => setTimeout(r, 260));
+  }
   const old = ws;
   ws = null; // its close is ours: no reconnect, no "you left" handling
   clearInterval(pingTimer);
@@ -5660,9 +5723,9 @@ async function travel(portal) {
   lastSaved = 0;
   savePosition(performance.now());
   updateCount();
-  if (MULTIPLAYER && !kicked) connect();
+  if (join && MULTIPLAYER && !kicked) connect();
   renderer.compile(scene, camera); // new lights and materials: compile now, behind the dark screen
-  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  if (!fast) await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
   travelFade.classList.remove("on");
   travelling = false;
 }
@@ -5918,6 +5981,63 @@ if (import.meta.env.DEV) {
       getLampIntensity: () => lampLights[0]?.intensity ?? 0,
     });
   });
+
+  // A stable handle for the offline quality/scene sample (sample/quality-scene-sample.html): it
+  // reads the real panel, the real renderer and the real scene switch, so the three can be compared.
+  // Dev-only, so the production build strips it, like the debug hub above.
+  const lampCasters = () => lampLights.filter((l) => l.castShadow).length;
+  window.__lofi = {
+    ready: () => qualityReady && (sceneId === HOME ? !!lobbyWorld : !!lake),
+    getQuality: () => ({ ...quality }),
+    preset: () => detectPreset(quality),
+    setPreset: (mode) => setQuality({ ...qualityPreset(mode) }),
+    setQuality: (patch) => setQuality({ ...quality, ...patch }),
+    travelTo: async (id) => {
+      const p = SCENES[sceneId].portals.find((q) => q.to === id);
+      if (!p) throw new Error(`no portal ${sceneId} -> ${id}`);
+      await travel(p, { connect: false, fast: true });
+      return sceneId;
+    },
+    panel: () => {
+      const panel = document.querySelector("#quality-panel");
+      const on = (sel) => [...document.querySelectorAll(sel)].filter((b) => b.classList.contains("on")).map((b) => b.dataset.value ?? b.dataset.mode);
+      return {
+        badge: panel?.querySelector(".badge")?.textContent ?? null,
+        preset: panel?.dataset.preset ?? null,
+        presetsOn: on("#quality-panel .presets button"),
+        rows: Object.fromEntries(
+          [...panel.querySelectorAll(".rows .row")].map((r) => [r.dataset.key, on(`#quality-panel .rows .row[data-key="${r.dataset.key}"] button`)]),
+        ),
+      };
+    },
+    render: () => ({
+      sceneId,
+      pixelRatio: renderer.getPixelRatio(),
+      shadowMapEnabled: renderer.shadowMap.enabled,
+      lampCasters: lampCasters(),
+      glowsVisible: lampGlows.filter((g) => g.visible).length,
+      rainDraw: rainGeometry.drawRange.count,
+      rainActive,
+      rainExpected: scaledCount(RAIN.count, quality.rain) * 2,
+      splashInstance: splashGeometry.instanceCount,
+      splashActive,
+      splashExpected: scaledCount(SPLASH, quality.rain),
+      fpsCap: quality.fpsCap,
+      effectiveFps: effectiveFps(quality.fpsCap, MOBILE),
+      isMobile: MOBILE,
+      lampLights: lampLights.length,
+      lampGlows: lampGlows.length,
+      shadowLights: shadowLights.length,
+      inScene: [lobbyRoot, lake?.group].filter((g) => g && g.parent === scene).map((g) => g.name),
+    }),
+    storage: () => {
+      try {
+        return loadQuality(localStorage);
+      } catch {
+        return null;
+      }
+    },
+  };
 }
 
 function loop() {

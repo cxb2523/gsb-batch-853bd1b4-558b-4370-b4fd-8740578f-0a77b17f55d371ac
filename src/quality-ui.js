@@ -1,64 +1,8 @@
 // Graphics settings popover UI: preset switcher (full / low) + per-feature toggles.
 import "./quality.css";
-import { detectPreset, QUALITY_PRESETS } from "./quality.js";
+import { activeOption, detectPreset, QUALITY_PRESETS, QUALITY_ROWS } from "./quality.js";
 
-const ROWS = [
-  {
-    key: "shadows",
-    label: "shadows",
-    title: "dynamic moon, sun and lamp shadows",
-    options: [
-      { value: true, text: "on" },
-      { value: false, text: "off" },
-    ],
-  },
-  {
-    key: "lights",
-    label: "lighting fx",
-    title: "lamp halos, candle light and wet-ground shine",
-    options: [
-      { value: true, text: "on" },
-      { value: false, text: "off" },
-    ],
-  },
-  {
-    key: "rain",
-    label: "rain drops",
-    title: "number of rain streaks and splashes",
-    options: [
-      { value: 1, text: "full" },
-      { value: 0.35, text: "light" },
-    ],
-  },
-  {
-    key: "ambient",
-    label: "ambient fx",
-    title: "fireflies, candle flicker, water motion and owl flight",
-    options: [
-      { value: true, text: "on" },
-      { value: false, text: "off" },
-    ],
-  },
-  {
-    key: "renderScale",
-    label: "resolution",
-    title: "render scale (75% is lighter on the GPU)",
-    options: [
-      { value: 1, text: "100%" },
-      { value: 0.75, text: "75%" },
-    ],
-  },
-  {
-    key: "fpsCap",
-    label: "fps limit",
-    title: "cap frame rate to save battery and GPU",
-    options: [
-      { value: "off", text: "off" },
-      { value: "mobile", text: "phones" },
-      { value: "30", text: "30" },
-    ],
-  },
-];
+const ROWS = QUALITY_ROWS;
 
 export function createQualityPanel({ button, getQuality, onPreset, onChange }) {
   const panel = document.createElement("div");
@@ -85,6 +29,7 @@ export function createQualityPanel({ button, getQuality, onPreset, onChange }) {
   const presetBtns = {};
   for (const [mode, text] of [["full", "full"], ["low", "low (L)"]]) {
     const b = Object.assign(document.createElement("button"), { type: "button", className: "q-btn", textContent: text });
+    b.dataset.mode = mode;
     b.addEventListener("click", (e) => {
       onPreset(mode);
       e.currentTarget.blur();
@@ -101,6 +46,7 @@ export function createQualityPanel({ button, getQuality, onPreset, onChange }) {
     const line = document.createElement("div");
     line.className = "row";
     line.title = row.title;
+    line.dataset.key = row.key;
     const label = Object.assign(document.createElement("span"), { textContent: row.label });
     const seg = document.createElement("div");
     seg.className = "seg";
@@ -113,6 +59,7 @@ export function createQualityPanel({ button, getQuality, onPreset, onChange }) {
         className: "q-btn",
         textContent: opt.text,
       });
+      b.dataset.value = JSON.stringify(opt.value);
       b.addEventListener("click", (e) => {
         onChange({ [row.key]: opt.value });
         e.currentTarget.blur();
@@ -141,6 +88,7 @@ export function createQualityPanel({ button, getQuality, onPreset, onChange }) {
   function sync() {
     const q = getQuality();
     const preset = detectPreset(q);
+    panel.dataset.preset = preset;
     badge.textContent = preset;
     badge.classList.toggle("low", preset !== "full");
     for (const mode of Object.keys(QUALITY_PRESETS)) {
@@ -150,7 +98,7 @@ export function createQualityPanel({ button, getQuality, onPreset, onChange }) {
     }
     for (const [key, list] of optionBtns) {
       for (const item of list) {
-        const active = q[key] === item.value;
+        const active = activeOption(q, key, item.value);
         item.btn.classList.toggle("on", active);
         item.btn.setAttribute("aria-pressed", String(active));
       }
