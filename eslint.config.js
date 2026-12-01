@@ -5,7 +5,7 @@ import pluginJs from '@eslint/js';
 import stylistic from '@stylistic/eslint-plugin';
 import jsdoc from 'eslint-plugin-jsdoc';
 
-export default [pluginJs.configs.recommended, stylistic.configs.recommended, {
+export default [{ ignores: ['**/*.test.js'] }, pluginJs.configs.recommended, stylistic.configs.recommended, {
 
     files: ['**/*.js', '**/*.cjs', '**/*.mjs', '**/*.ts'],
     ignores: ['**/*.test.js'],

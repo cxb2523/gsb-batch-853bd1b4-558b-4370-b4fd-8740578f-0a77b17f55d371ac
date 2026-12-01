@@ -6,6 +6,12 @@ This project adheres to [Semantic Versioning](https://semver.org) and follows th
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- **Engine Switching**: `setEngine()` is now serialized and race-safe. Only one switch runs at a time; requests made while a switch is in progress are queued "last request wins", and superseded requests resolve to `false` without touching the current engine or firing events. If disabling the old engine fails, the switch aborts, the current engine stays unchanged, the returned promise rejects, and no `player/engine/switched` event is fired. On success, `setEngine()` resolves to `true` and `getEngine()` reflects the new engine.
+
 ## [1.4.0] - 2026-09-07
 
 ### Added

@@ -1,5 +1,6 @@
 import { clone, extend, isBoolean, isArray, isObject, isString, isSymbol, isFunction, isUndefined } from '../../lib/util/object.js';
 import { publish, subscribe, unsubscribe } from '../../lib/util/publisher.js';
+import EngineSwitchCoordinator from './EngineSwitchCoordinator.js';
 
 /**
  * The `Player` class is the core entry point of the entire system. It is responsible for instantiating and configuring all registered subcomponents, setting up the DOM environment,
@@ -92,6 +93,19 @@ export default class Player {
      * @type {Object}
      */
     #currentEngine;
+
+    /**
+     * Coordinates engine switches: only one switch runs at a time, concurrent
+     * requests are resolved "last request wins", and a failing switch leaves
+     * the current engine untouched.
+     * @type {EngineSwitchCoordinator}
+     */
+    #engineSwitcher = new EngineSwitchCoordinator({
+        getCurrentEngineId: () => this.#currentEngine,
+        setCurrentEngine: engineId => { this.#currentEngine = engineId; },
+        getEngineEntry: engineId => this.#engines.get(engineId),
+        publish: (topic, data) => this.publish(topic, data, { async: false }, this.#apiKey)
+    });
 
     /**
      * Intersection Observer instance.
@@ -363,18 +377,24 @@ export default class Player {
     }
 
     /**
-     * Sets the current engine, disabling the old engine.
-     * @param  {string}  newEngine        The id of the engine to set.
-     * @param  {Object}  [options]        The options for the engine.
-     * @param  {boolean} options.suspend  If `true`, the current engine will be suspended.
-     * @param  {boolean} options.resume   If `true`, the new engine will be resumed.
-     * @param  {Object}  options.params   Additional parameters for engine switching.
-     * @param  {symbol}  [apiKey]         Token needed to grant access in secure mode.
-     * @throws {Error}                    If apiKey does not match in secure mode.
-     * @throws {Error}                    If engine does not exist.
-     * @fires module:src/core/Player#engine/set
+     * Sets the current engine, disabling the old engine. Only one switch runs at a time: if a switch is already
+     * in progress, the request is queued and only the most recently queued request is executed afterwards
+     * ("last request wins"). Superseded requests resolve to `false` and neither change the current engine
+     * nor publish any events. If disabling the old engine fails, the switch is aborted and the current
+     * engine remains unchanged.
+     * @param   {string}           newEngine        The id of the engine to set.
+     * @param   {Object}           [options]        The options for the engine.
+     * @param   {boolean}          options.suspend  If `true`, the current engine will be suspended.
+     * @param   {boolean}          options.resume   If `true`, the new engine will be resumed.
+     * @param   {Object}           options.params   Additional parameters for engine switching.
+     * @param   {symbol}           [apiKey]         Token needed to grant access in secure mode.
+     * @returns {Promise<boolean>}                  Resolves to `true` if the switch was performed, `false` if the request was superseded by a newer one or the engine was already active. Rejects if disabling the old engine failed; in that case the current engine remains unchanged and no `player/engine/switched` event is fired.
+     * @throws  {Error}                             If apiKey does not match in secure mode.
+     * @throws  {Error}                             If engine does not exist.
+     * @fires module:src/core/Player#player/engine/set
+     * @fires module:src/core/Player#player/engine/switched
      */
-    async setEngine(newEngine, options = { suspend: false, resume: false, params: {} }, apiKey) {
+    async setEngine(newEngine, options = { suspend: false, resume: false, params: {} }, apiKey) { // eslint-disable-line require-await -- async signature kept so validation errors surface as rejections
 
         if (this.#apiKey) {
             const lastArg = arguments[arguments.length - 1], // eslint-disable-line prefer-rest-params
@@ -384,29 +404,9 @@ export default class Player {
 
         if (!this.#engines.has(newEngine)) throw new Error(`[VisionPlayer] Engine ${newEngine} does not exist.`);
 
-        if (this.#currentEngine === newEngine) return;
+        if (this.#currentEngine === newEngine) return false;
 
-        const oldEngine = this.#currentEngine,
-              oldCapabilities = this.#engines.get(oldEngine)?.capabilities ?? {},
-              newCapabilities = this.#engines.get(newEngine)?.capabilities ?? {};
-
-        this.publish('player/engine/set', {
-            from: { id: oldEngine, capabilities: oldCapabilities },
-            to: { id: newEngine, capabilities: newCapabilities },
-            options
-        }, { async: false }, this.#apiKey);
-
-        await this.#engines.get(oldEngine)?.engine.disable(options);
-
-        this.#currentEngine = newEngine;
-
-        await this.#engines.get(newEngine).engine.enable(options);
-
-        this.publish('player/engine/switched', {
-            from: { id: oldEngine, capabilities: oldCapabilities },
-            to: { id: newEngine, capabilities: newCapabilities },
-            options
-        }, { async: false }, this.#apiKey);
+        return this.#engineSwitcher.setEngine(newEngine, options);
 
     }
 
