@@ -286,6 +286,14 @@
       state.jumpKeyDown = false;
     }
 
+    // Canonical "drop held input" used when the run is paused or the tab loses
+    // focus. Unlike endJump() this applies NO release physics — it only drops
+    // the held-key flag. Recorder and replay must both go through this exact
+    // path so live runs and replays stay bit-identical.
+    function clearHeld(){
+      state.jumpKeyDown = false;
+    }
+
     function spawnEnemy(){
       const size = state.player.h / 2;
       state.enemies.push({ x: WORLD_W + 40, y: GROUND_Y - size, w: size, h: size, alive: true, legPhase: 0 });
@@ -506,6 +514,7 @@
       step,
       startJump,
       endJump,
+      clearHeld,
       triggerHeroSpawn,
       getSnapshot
     };

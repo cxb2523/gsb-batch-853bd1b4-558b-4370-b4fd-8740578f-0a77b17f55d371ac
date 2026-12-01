@@ -881,7 +881,7 @@ function stepActiveSim(){
       else if(code === E.SPAWN_PIT){ if(activeSim.triggerHeroSpawn('pit')) sfxSpawnTrap(); }
       else if(code === E.SPAWN_BUSH){ if(activeSim.triggerHeroSpawn('bush')) sfxSpawnTrap(); }
       else if(code === E.SPAWN_ENEMY){ if(activeSim.triggerHeroSpawn('enemy')) sfxSpawnTrap(); }
-      else if(code === E.CLEAR_HELD){ activeSim.state.jumpKeyDown = false; }
+      else if(code === E.CLEAR_HELD){ activeSim.clearHeld(); }
       activeReplayEvIdx++;
     }
     if(activeSim.state.simTicks >= activeReplayFinalTick){

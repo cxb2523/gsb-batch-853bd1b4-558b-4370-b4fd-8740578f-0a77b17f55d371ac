@@ -157,35 +157,63 @@
     }
     const sim = SimModule.createSim(opts);
     const events = [];
+    let finalized = false;
+
+    // An input may only mutate the sim when it is also appended to the event
+    // log — that atomicity is what keeps the live run and the replay in sync.
+    function canRecord(){
+      return !finalized && sim.state.gameState === 'playing' && events.length < MAX_REPLAY_EVENTS;
+    }
 
     function pushEvent(code){
-      if(sim.state.gameState !== 'playing') return;
-      if(events.length >= MAX_REPLAY_EVENTS) return;
+      if(!canRecord()) return false;
       events.push({ tick: sim.state.simTicks, code });
+      return true;
     }
 
     function startJump(){
-      pushEvent(EVT.JUMP_DOWN);
+      if(sim.state.gameState !== 'playing') return false;
+      if(!pushEvent(EVT.JUMP_DOWN)) return false;
       return sim.startJump();
     }
 
     function endJump(){
-      pushEvent(EVT.JUMP_UP);
+      if(sim.state.gameState !== 'playing'){
+        // Recording is sealed once the run ends; tidy the sim only.
+        sim.endJump();
+        return;
+      }
+      if(!pushEvent(EVT.JUMP_UP)) return;
       sim.endJump();
     }
 
+    function clearHeld(){
+      if(typeof sim.clearHeld === 'function') sim.clearHeld();
+      else sim.state.jumpKeyDown = false;
+    }
+
     function clearHeldOnPause(){
-      if(sim.state.jumpKeyDown){
-        pushEvent(EVT.CLEAR_HELD);
-        sim.state.jumpKeyDown = false;
+      if(!sim.state.jumpKeyDown) return;
+      if(sim.state.gameState !== 'playing'){
+        // Run already over: nothing more may be recorded.
+        clearHeld();
+        return;
       }
+      // Record the clear and apply it atomically, so a pause/blur clear is
+      // always captured and replays in the same order it happened live.
+      if(pushEvent(EVT.CLEAR_HELD)) clearHeld();
     }
 
     function triggerHeroSpawn(kind){
       const code = kind === 'pit' ? EVT.SPAWN_PIT : kind === 'bush' ? EVT.SPAWN_BUSH : kind === 'enemy' ? EVT.SPAWN_ENEMY : 0;
       if(!code) return false;
-      pushEvent(code);
-      return sim.triggerHeroSpawn(kind);
+      if(sim.state.gameState !== 'playing') return false;
+      if(!canRecord()) return false;
+      // Only successful spawns (cooldown ready) enter the log, so the recorded
+      // trap events and the cooldown state stay consistent under replay.
+      const ok = sim.triggerHeroSpawn(kind);
+      if(ok) pushEvent(code);
+      return ok;
     }
 
     function step(){
@@ -193,6 +221,7 @@
     }
 
     function finalize(){
+      finalized = true; // seal the log: no events may be appended after the run
       const rawBytes = encodeEvents(events);
       const eventsB64 = encodeBytesToBase64(rawBytes);
       const envelope = {
@@ -266,6 +295,10 @@
     if(!bytes) return { ok: false, error: 'Invalid Base64 payload' };
     const decoded = decodeEvents(bytes, envelope.eventCount);
     if(!decoded.ok) return decoded;
+    const evts = decoded.events;
+    if(evts.length && evts[evts.length - 1].tick > envelope.finalTick){
+      return { ok: false, error: 'Event tick ' + evts[evts.length - 1].tick + ' exceeds finalTick ' + envelope.finalTick };
+    }
     return { ok: true, header: envelope, events: decoded.events, rawBytes: bytes.length };
   }
 
@@ -275,7 +308,10 @@
     else if(code === EVT.SPAWN_PIT) sim.triggerHeroSpawn('pit');
     else if(code === EVT.SPAWN_BUSH) sim.triggerHeroSpawn('bush');
     else if(code === EVT.SPAWN_ENEMY) sim.triggerHeroSpawn('enemy');
-    else if(code === EVT.CLEAR_HELD) sim.state.jumpKeyDown = false;
+    else if(code === EVT.CLEAR_HELD){
+      if(typeof sim.clearHeld === 'function') sim.clearHeld();
+      else sim.state.jumpKeyDown = false;
+    }
   }
 
   function verifyReplay(envelope, SimModule){
@@ -302,6 +338,10 @@
     const actualCause = sim.state.stopCause || 'cap';
     if(sim.state.simTicks !== dec.header.finalTick){
       return { ok: false, error: 'Replay tick mismatch: ' + sim.state.simTicks + ' vs ' + dec.header.finalTick };
+    }
+    if(evIdx < events.length){
+      const ev = events[evIdx];
+      return { ok: false, error: 'Replay event beyond finalTick: event #' + evIdx + ' (code ' + ev.code + ') at tick ' + ev.tick + ' with finalTick ' + dec.header.finalTick };
     }
     if(actualScore !== dec.header.finalScore){
       return { ok: false, error: 'Replay score mismatch: ' + actualScore + ' vs ' + dec.header.finalScore };
